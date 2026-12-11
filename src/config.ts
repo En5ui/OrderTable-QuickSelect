@@ -17,7 +17,7 @@ export const DEFAULT_SETTINGS: QuickSelectSettings = {
   humanPace: true,
   highlightTarget: true,
   maxMonthSteps: 12,
-  monitorIntervalMinutes: 3,
+  monitorIntervalSeconds: 60,
   monitorSoundEnabled: true,
   monitorNotifyEnabled: true,
   monitorMaxChecks: 40,
@@ -243,12 +243,16 @@ export function normalizeSettings(raw: Partial<QuickSelectSettings> | null | und
         ? source.highlightTarget
         : DEFAULT_SETTINGS.highlightTarget,
     maxMonthSteps: clampInt(source.maxMonthSteps, 1, 24, DEFAULT_SETTINGS.maxMonthSteps),
-    // 嚴格強制長間隔：最低 2 分鐘（120 秒），最高 30 分鐘
-    monitorIntervalMinutes: clampInt(
-      source.monitorIntervalMinutes,
-      2,
-      30,
-      DEFAULT_SETTINGS.monitorIntervalMinutes
+    // 可自訂秒數（最低保護下限 15 秒，最高 3600 秒）；向下相容舊版 monitorIntervalMinutes
+    monitorIntervalSeconds: clampInt(
+      typeof source.monitorIntervalSeconds === 'number' && Number.isFinite(source.monitorIntervalSeconds)
+        ? source.monitorIntervalSeconds
+        : typeof source.monitorIntervalMinutes === 'number' && Number.isFinite(source.monitorIntervalMinutes)
+          ? source.monitorIntervalMinutes * 60
+          : DEFAULT_SETTINGS.monitorIntervalSeconds,
+      15,
+      3600,
+      DEFAULT_SETTINGS.monitorIntervalSeconds
     ),
     monitorSoundEnabled:
       typeof source.monitorSoundEnabled === 'boolean'

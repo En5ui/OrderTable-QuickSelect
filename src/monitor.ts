@@ -11,8 +11,9 @@ import type { QuickSelectRunSummary, QuickSelectSettings } from './types';
 
 export const MONITOR_SESSION_KEY = 'ordertable_inline_quickselect_monitor_v1';
 
-/** 強制最低長間隔（毫秒）：2 分鐘，避免高頻刷單與觸發風控 */
-export const MIN_MONITOR_INTERVAL_MS = 120_000;
+/** 最低安全下限（秒 / 毫秒）：15 秒，避免 0 秒無限重整 */
+export const MIN_MONITOR_INTERVAL_SEC = 15;
+export const MIN_MONITOR_INTERVAL_MS = MIN_MONITOR_INTERVAL_SEC * 1000;
 
 export interface MonitorSession {
   active: boolean;
@@ -60,16 +61,19 @@ export function getCurrentUrlKey(): string {
 }
 
 /**
- * 計算下一次溫和檢查的延遲毫秒數：
- * 基準為 monitorIntervalMinutes（強制 >= 2 分鐘），再額外加上 0% ~ 35% 隨機抖動，避免固定節奏。
+ * 計算下一次檢查的延遲毫秒數：
+ * 基準為 monitorIntervalSeconds（可自訂秒數，強制 >= 15 秒），再額外加上 0% ~ 25% 隨機抖動，避免固定節奏。
  */
 export function computeNextGentleDelayMs(
-  intervalMinutes: number,
+  intervalSeconds: number,
   randomFn: () => number = Math.random
 ): number {
-  const safeMinutes = Math.max(2, Math.min(30, Math.round(intervalMinutes || 3)));
-  const baseMs = Math.max(MIN_MONITOR_INTERVAL_MS, safeMinutes * 60_000);
-  const jitterRatio = Math.max(0, Math.min(1, randomFn())) * 0.35;
+  const safeSeconds = Math.max(
+    MIN_MONITOR_INTERVAL_SEC,
+    Math.min(3600, Math.round(Number(intervalSeconds) || 60))
+  );
+  const baseMs = Math.max(MIN_MONITOR_INTERVAL_MS, safeSeconds * 1000);
+  const jitterRatio = Math.max(0, Math.min(1, randomFn())) * 0.25;
   return Math.round(baseMs * (1 + jitterRatio));
 }
 
@@ -193,7 +197,7 @@ export function createGentleMonitor(
 
   function scheduleNextReloadCheck(settings: QuickSelectSettings): void {
     clearTimers();
-    const delayMs = computeNextGentleDelayMs(settings.monitorIntervalMinutes);
+    const delayMs = computeNextGentleDelayMs(settings.monitorIntervalSeconds);
     nextCheckAt = Date.now() + delayMs;
     phase = 'waiting';
     active = true;

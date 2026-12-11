@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         OrderTable inline 快速選位助手 (QuickSelect)
 // @namespace    https://github.com/En5ui/OrderTable-QuickSelect
-// @version      1.3.0
+// @version      1.4.0
 // @description  在 inline 線上訂位頁面的「一鍵填表 (Alt+Q)」正上方新增「⚡ 快速選位」與溫和長間隔空位提醒按鈕，以貼近人類操作節奏選取人數、複選／不限日期、桌型備援與用餐時段，找到空位立即播放提醒音效與桌面通知。絕不繞過驗證或高頻刷單。
 // @author       En5ui
 // @match        https://inline.app/booking/*
@@ -34,7 +34,7 @@
     humanPace: true,
     highlightTarget: true,
     maxMonthSteps: 12,
-    monitorIntervalMinutes: 3,
+    monitorIntervalSeconds: 60,
     monitorSoundEnabled: true,
     monitorNotifyEnabled: true,
     monitorMaxChecks: 40
@@ -236,12 +236,12 @@
       humanPace: typeof source.humanPace === "boolean" ? source.humanPace : DEFAULT_SETTINGS.humanPace,
       highlightTarget: typeof source.highlightTarget === "boolean" ? source.highlightTarget : DEFAULT_SETTINGS.highlightTarget,
       maxMonthSteps: clampInt(source.maxMonthSteps, 1, 24, DEFAULT_SETTINGS.maxMonthSteps),
-      // 嚴格強制長間隔：最低 2 分鐘（120 秒），最高 30 分鐘
-      monitorIntervalMinutes: clampInt(
-        source.monitorIntervalMinutes,
-        2,
-        30,
-        DEFAULT_SETTINGS.monitorIntervalMinutes
+      // 可自訂秒數（最低保護下限 15 秒，最高 3600 秒）；向下相容舊版 monitorIntervalMinutes
+      monitorIntervalSeconds: clampInt(
+        typeof source.monitorIntervalSeconds === "number" && Number.isFinite(source.monitorIntervalSeconds) ? source.monitorIntervalSeconds : typeof source.monitorIntervalMinutes === "number" && Number.isFinite(source.monitorIntervalMinutes) ? source.monitorIntervalMinutes * 60 : DEFAULT_SETTINGS.monitorIntervalSeconds,
+        15,
+        3600,
+        DEFAULT_SETTINGS.monitorIntervalSeconds
       ),
       monitorSoundEnabled: typeof source.monitorSoundEnabled === "boolean" ? source.monitorSoundEnabled : DEFAULT_SETTINGS.monitorSoundEnabled,
       monitorNotifyEnabled: typeof source.monitorNotifyEnabled === "boolean" ? source.monitorNotifyEnabled : DEFAULT_SETTINGS.monitorNotifyEnabled,
@@ -1828,7 +1828,8 @@
 
   // src/monitor.ts
   var MONITOR_SESSION_KEY = "ordertable_inline_quickselect_monitor_v1";
-  var MIN_MONITOR_INTERVAL_MS = 12e4;
+  var MIN_MONITOR_INTERVAL_SEC = 15;
+  var MIN_MONITOR_INTERVAL_MS = MIN_MONITOR_INTERVAL_SEC * 1e3;
   function getCurrentUrlKey() {
     try {
       return `${window.location.origin}${window.location.pathname}`;
@@ -1836,10 +1837,13 @@
       return "default";
     }
   }
-  function computeNextGentleDelayMs(intervalMinutes, randomFn = Math.random) {
-    const safeMinutes = Math.max(2, Math.min(30, Math.round(intervalMinutes || 3)));
-    const baseMs = Math.max(MIN_MONITOR_INTERVAL_MS, safeMinutes * 6e4);
-    const jitterRatio = Math.max(0, Math.min(1, randomFn())) * 0.35;
+  function computeNextGentleDelayMs(intervalSeconds, randomFn = Math.random) {
+    const safeSeconds = Math.max(
+      MIN_MONITOR_INTERVAL_SEC,
+      Math.min(3600, Math.round(Number(intervalSeconds) || 60))
+    );
+    const baseMs = Math.max(MIN_MONITOR_INTERVAL_MS, safeSeconds * 1e3);
+    const jitterRatio = Math.max(0, Math.min(1, randomFn())) * 0.25;
     return Math.round(baseMs * (1 + jitterRatio));
   }
   function isAvailabilityFound(summary) {
@@ -1948,7 +1952,7 @@
     }
     function scheduleNextReloadCheck(settings) {
       clearTimers();
-      const delayMs = computeNextGentleDelayMs(settings.monitorIntervalMinutes);
+      const delayMs = computeNextGentleDelayMs(settings.monitorIntervalSeconds);
       nextCheckAt = Date.now() + delayMs;
       phase = "waiting";
       active = true;
@@ -2371,18 +2375,25 @@
 
     <div style="margin-bottom:12px;padding:10px;border:1px solid #e2e8f0;border-radius:10px;background:#f8fafc;">
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
-        <span style="font-size:12px;font-weight:700;color:#0f172a;">🔔 長間隔空位提醒（防風控低頻模式）</span>
+        <span style="font-size:12px;font-weight:700;color:#0f172a;">🔔 空位監測與聲音提醒</span>
         <button type="button" id="ot-qs-test-sound" style="height:26px;padding:0 8px;border:1px solid #cbd5e1;border-radius:6px;background:#ffffff;color:#0f172a;font-size:11.5px;font-weight:600;cursor:pointer;">🔊 試聽音效</button>
       </div>
-      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:6px;align-items:center;">
-        <label for="ot-qs-monitor-interval" style="font-size:12px;color:#334155;">檢查間隔（最低 2 分鐘）</label>
-        <select id="ot-qs-monitor-interval" style="height:30px;padding:0 8px;border:1px solid #cbd5e1;border-radius:6px;font-size:12px;background:#ffffff;">
-          <option value="2">每 2 分鐘 (+隨機延遲)</option>
-          <option value="3">每 3 分鐘 (建議)</option>
-          <option value="5">每 5 分鐘 (+隨機延遲)</option>
-          <option value="10">每 10 分鐘 (+隨機延遲)</option>
-          <option value="15">每 15 分鐘 (+隨機延遲)</option>
-        </select>
+      <div style="display:grid;grid-template-columns:1fr 110px;gap:8px;margin-bottom:6px;align-items:center;">
+        <label for="ot-qs-monitor-seconds" style="font-size:12px;color:#334155;">檢查間隔（自訂秒數，最低 15 秒）</label>
+        <div style="display:flex;align-items:center;gap:4px;">
+          <input id="ot-qs-monitor-seconds" type="number" min="15" max="3600" step="5" style="width:100%;box-sizing:border-box;height:30px;padding:0 8px;border:1px solid #cbd5e1;border-radius:6px;font-size:12.5px;background:#ffffff;" />
+          <span style="font-size:12px;color:#475569;white-space:nowrap;">秒</span>
+        </div>
+      </div>
+      <div style="display:flex;flex-wrap:wrap;gap:4px;margin-bottom:6px;">
+        <button type="button" class="ot-qs-sec-preset" data-sec="15" style="padding:2px 7px;border:1px solid #cbd5e1;border-radius:999px;background:#ffffff;color:#334155;font-size:11px;cursor:pointer;">15秒</button>
+        <button type="button" class="ot-qs-sec-preset" data-sec="30" style="padding:2px 7px;border:1px solid #cbd5e1;border-radius:999px;background:#ffffff;color:#334155;font-size:11px;cursor:pointer;">30秒</button>
+        <button type="button" class="ot-qs-sec-preset" data-sec="60" style="padding:2px 7px;border:1px solid #cbd5e1;border-radius:999px;background:#ffffff;color:#334155;font-size:11px;cursor:pointer;">60秒</button>
+        <button type="button" class="ot-qs-sec-preset" data-sec="120" style="padding:2px 7px;border:1px solid #cbd5e1;border-radius:999px;background:#ffffff;color:#334155;font-size:11px;cursor:pointer;">120秒</button>
+        <button type="button" class="ot-qs-sec-preset" data-sec="180" style="padding:2px 7px;border:1px solid #cbd5e1;border-radius:999px;background:#ffffff;color:#334155;font-size:11px;cursor:pointer;">180秒</button>
+      </div>
+      <div id="ot-qs-monitor-warn" style="display:none;margin-bottom:6px;font-size:11px;color:#b45309;background:#fffbeb;border:1px solid #fde68a;border-radius:6px;padding:4px 8px;">
+        ⚠️ 低於 60 秒較可能觸發網站限流或驗證；若被偵測將自動立即停止。
       </div>
       <div style="display:flex;flex-direction:column;gap:4px;font-size:12px;color:#334155;">
         <label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
@@ -2412,7 +2423,7 @@
     </div>
 
     <p style="margin:10px 0 0;font-size:11px;color:#64748b;line-height:1.45;">
-      合規提醒：長間隔監測強制 ≥ 2 分鐘並加上隨機延遲，找到空位或遇 CAPTCHA、簡訊驗證碼、限流、付款畫面會立即自動停止交由您操作。
+      合規提醒：監測間隔支援自訂秒數（最低 15 秒＋隨機延遲），找到空位或遇 CAPTCHA、簡訊驗證碼、限流、付款畫面會立即自動停止交由您操作。
     </p>
   `;
     modalBackdrop.appendChild(modalCard);
@@ -2583,6 +2594,13 @@
         chipsContainer.appendChild(chip);
       });
     }
+    function syncMonitorWarnVisibility() {
+      const secInput = modalCard.querySelector("#ot-qs-monitor-seconds");
+      const warnEl = modalCard.querySelector("#ot-qs-monitor-warn");
+      if (!secInput || !warnEl) return;
+      const val = Number(secInput.value);
+      warnEl.style.display = Number.isFinite(val) && val < 60 ? "block" : "none";
+    }
     function populateModalFields(settings) {
       const adultsInput = modalCard.querySelector("#ot-qs-adults");
       const kidsInput = modalCard.querySelector("#ot-qs-kids");
@@ -2592,7 +2610,7 @@
       const fallbackAnyInput = modalCard.querySelector("#ot-qs-fallback-any-date");
       const seatsInput = modalCard.querySelector("#ot-qs-seats");
       const timesInput = modalCard.querySelector("#ot-qs-times");
-      const monitorIntervalSel = modalCard.querySelector("#ot-qs-monitor-interval");
+      const monitorSecInput = modalCard.querySelector("#ot-qs-monitor-seconds");
       const monitorSoundInput = modalCard.querySelector("#ot-qs-monitor-sound");
       const monitorNotifyInput = modalCard.querySelector("#ot-qs-monitor-notify");
       const autoTimeInput = modalCard.querySelector("#ot-qs-auto-time");
@@ -2610,10 +2628,7 @@
       if (fallbackAnyInput) fallbackAnyInput.checked = settings.fallbackToAnyAvailableDate;
       if (seatsInput) seatsInput.value = settings.seatingPreferences.join("\n");
       if (timesInput) timesInput.value = settings.preferredTimes.join(", ");
-      if (monitorIntervalSel) {
-        const valStr = String(settings.monitorIntervalMinutes);
-        monitorIntervalSel.value = Array.from(monitorIntervalSel.options).some((o) => o.value === valStr) ? valStr : "3";
-      }
+      if (monitorSecInput) monitorSecInput.value = String(settings.monitorIntervalSeconds);
       if (monitorSoundInput) monitorSoundInput.checked = settings.monitorSoundEnabled;
       if (monitorNotifyInput) monitorNotifyInput.checked = settings.monitorNotifyEnabled;
       if (autoTimeInput) autoTimeInput.checked = settings.autoSelectFirstAvailableTime;
@@ -2621,6 +2636,7 @@
       if (highlightInput) highlightInput.checked = settings.highlightTarget;
       renderDateChips();
       syncDateModeVisibility();
+      syncMonitorWarnVisibility();
     }
     function readModalSettings() {
       const adultsInput = modalCard.querySelector("#ot-qs-adults");
@@ -2630,7 +2646,7 @@
       const fallbackAnyInput = modalCard.querySelector("#ot-qs-fallback-any-date");
       const seatsInput = modalCard.querySelector("#ot-qs-seats");
       const timesInput = modalCard.querySelector("#ot-qs-times");
-      const monitorIntervalSel = modalCard.querySelector("#ot-qs-monitor-interval");
+      const monitorSecInput = modalCard.querySelector("#ot-qs-monitor-seconds");
       const monitorSoundInput = modalCard.querySelector("#ot-qs-monitor-sound");
       const monitorNotifyInput = modalCard.querySelector("#ot-qs-monitor-notify");
       const autoTimeInput = modalCard.querySelector("#ot-qs-auto-time");
@@ -2647,7 +2663,7 @@
         fallbackToAnyAvailableDate: Boolean(fallbackAnyInput?.checked ?? true),
         seatingPreferences: normalizeStringList(seatsInput?.value || ""),
         preferredTimes: normalizeStringList(timesInput?.value || "", []),
-        monitorIntervalMinutes: Number(monitorIntervalSel?.value ?? 3),
+        monitorIntervalSeconds: Number(monitorSecInput?.value ?? 60),
         monitorSoundEnabled: Boolean(monitorSoundInput?.checked ?? true),
         monitorNotifyEnabled: Boolean(monitorNotifyInput?.checked ?? true),
         autoSelectFirstAvailableTime: Boolean(autoTimeInput?.checked ?? true),
@@ -2764,12 +2780,22 @@
       draftDates = Array.from(new Set(normalizeStringList(input.value, [])));
       renderDateChips();
     });
+    modalCard.querySelector("#ot-qs-monitor-seconds")?.addEventListener("input", syncMonitorWarnVisibility);
+    modalCard.querySelectorAll(".ot-qs-sec-preset").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const secInput = modalCard.querySelector("#ot-qs-monitor-seconds");
+        if (secInput && btn.dataset.sec) {
+          secInput.value = btn.dataset.sec;
+          syncMonitorWarnVisibility();
+        }
+      });
+    });
     modalCard.querySelector("#ot-qs-save-only")?.addEventListener("click", () => {
       const saved = readModalSettings();
       closeSettingsModal();
       const dateDesc = saved.dateMode === "any_available" ? "只要有位置都可以" : saved.targetDates.join(" → ") || "未指定日期";
       showToast(
-        `✓ 設定已儲存：${saved.adults}大${saved.kids}小・${dateDesc}・每 ${saved.monitorIntervalMinutes} 分鐘提醒`,
+        `✓ 設定已儲存：${saved.adults}大${saved.kids}小・${dateDesc}・每 ${saved.monitorIntervalSeconds} 秒提醒`,
         "success"
       );
     });
@@ -2818,7 +2844,7 @@
   }
 
   // src/index.ts
-  var VERSION = true ? "1.3.0" : "1.3.0";
+  var VERSION = true ? "1.4.0" : "1.4.0";
   function bootstrapQuickSelect() {
     if (document.getElementById(BAR_ID)) {
       throw new Error("[OrderTable-QuickSelect] UI is already mounted.");

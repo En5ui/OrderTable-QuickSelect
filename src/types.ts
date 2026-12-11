@@ -27,13 +27,15 @@ export interface QuickSelectSettings {
   highlightTarget: boolean;
   /** 跨月翻頁最大步數上限（防止異常頁面無窮翻月） */
   maxMonthSteps: number;
-  /** 長間隔空位監測基準分鐘數（最低強制 2 分鐘，實際會加上 0–35% 隨機抖動） */
-  monitorIntervalMinutes: number;
+  /** 空位監測基準秒數（可自訂秒數，最低 15 秒、最高 3600 秒，實際會加上 0–25% 隨機抖動） */
+  monitorIntervalSeconds: number;
+  /** 向下相容舊版設定（分鐘） */
+  monitorIntervalMinutes?: number;
   /** 監測找到空位時是否播放提醒音效 */
   monitorSoundEnabled: boolean;
   /** 監測找到空位時是否發送桌面通知 */
   monitorNotifyEnabled: boolean;
-  /** 單次啟動長間隔監測最多檢查次數上限（防止忘記關分頁無限執行） */
+  /** 單次啟動監測最多檢查次數上限（防止忘記關分頁無限執行） */
   monitorMaxChecks: number;
 }
 

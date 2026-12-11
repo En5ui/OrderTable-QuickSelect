@@ -16,7 +16,7 @@ import { createGentleMonitor, type GentleMonitorController } from './monitor';
 import { BAR_ID, createQuickSelectUI, findQuickFillAnchor, type QuickSelectUIController } from './ui';
 import type { DebugApi } from './types';
 
-const VERSION = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '1.3.0';
+const VERSION = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '1.4.0';
 
 export interface BootstrapHandle {
   ui: QuickSelectUIController;

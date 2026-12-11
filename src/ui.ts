@@ -321,18 +321,25 @@ export function createQuickSelectUI(
 
     <div style="margin-bottom:12px;padding:10px;border:1px solid #e2e8f0;border-radius:10px;background:#f8fafc;">
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
-        <span style="font-size:12px;font-weight:700;color:#0f172a;">🔔 長間隔空位提醒（防風控低頻模式）</span>
+        <span style="font-size:12px;font-weight:700;color:#0f172a;">🔔 空位監測與聲音提醒</span>
         <button type="button" id="ot-qs-test-sound" style="height:26px;padding:0 8px;border:1px solid #cbd5e1;border-radius:6px;background:#ffffff;color:#0f172a;font-size:11.5px;font-weight:600;cursor:pointer;">🔊 試聽音效</button>
       </div>
-      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:6px;align-items:center;">
-        <label for="ot-qs-monitor-interval" style="font-size:12px;color:#334155;">檢查間隔（最低 2 分鐘）</label>
-        <select id="ot-qs-monitor-interval" style="height:30px;padding:0 8px;border:1px solid #cbd5e1;border-radius:6px;font-size:12px;background:#ffffff;">
-          <option value="2">每 2 分鐘 (+隨機延遲)</option>
-          <option value="3">每 3 分鐘 (建議)</option>
-          <option value="5">每 5 分鐘 (+隨機延遲)</option>
-          <option value="10">每 10 分鐘 (+隨機延遲)</option>
-          <option value="15">每 15 分鐘 (+隨機延遲)</option>
-        </select>
+      <div style="display:grid;grid-template-columns:1fr 110px;gap:8px;margin-bottom:6px;align-items:center;">
+        <label for="ot-qs-monitor-seconds" style="font-size:12px;color:#334155;">檢查間隔（自訂秒數，最低 15 秒）</label>
+        <div style="display:flex;align-items:center;gap:4px;">
+          <input id="ot-qs-monitor-seconds" type="number" min="15" max="3600" step="5" style="width:100%;box-sizing:border-box;height:30px;padding:0 8px;border:1px solid #cbd5e1;border-radius:6px;font-size:12.5px;background:#ffffff;" />
+          <span style="font-size:12px;color:#475569;white-space:nowrap;">秒</span>
+        </div>
+      </div>
+      <div style="display:flex;flex-wrap:wrap;gap:4px;margin-bottom:6px;">
+        <button type="button" class="ot-qs-sec-preset" data-sec="15" style="padding:2px 7px;border:1px solid #cbd5e1;border-radius:999px;background:#ffffff;color:#334155;font-size:11px;cursor:pointer;">15秒</button>
+        <button type="button" class="ot-qs-sec-preset" data-sec="30" style="padding:2px 7px;border:1px solid #cbd5e1;border-radius:999px;background:#ffffff;color:#334155;font-size:11px;cursor:pointer;">30秒</button>
+        <button type="button" class="ot-qs-sec-preset" data-sec="60" style="padding:2px 7px;border:1px solid #cbd5e1;border-radius:999px;background:#ffffff;color:#334155;font-size:11px;cursor:pointer;">60秒</button>
+        <button type="button" class="ot-qs-sec-preset" data-sec="120" style="padding:2px 7px;border:1px solid #cbd5e1;border-radius:999px;background:#ffffff;color:#334155;font-size:11px;cursor:pointer;">120秒</button>
+        <button type="button" class="ot-qs-sec-preset" data-sec="180" style="padding:2px 7px;border:1px solid #cbd5e1;border-radius:999px;background:#ffffff;color:#334155;font-size:11px;cursor:pointer;">180秒</button>
+      </div>
+      <div id="ot-qs-monitor-warn" style="display:none;margin-bottom:6px;font-size:11px;color:#b45309;background:#fffbeb;border:1px solid #fde68a;border-radius:6px;padding:4px 8px;">
+        ⚠️ 低於 60 秒較可能觸發網站限流或驗證；若被偵測將自動立即停止。
       </div>
       <div style="display:flex;flex-direction:column;gap:4px;font-size:12px;color:#334155;">
         <label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
@@ -362,7 +369,7 @@ export function createQuickSelectUI(
     </div>
 
     <p style="margin:10px 0 0;font-size:11px;color:#64748b;line-height:1.45;">
-      合規提醒：長間隔監測強制 ≥ 2 分鐘並加上隨機延遲，找到空位或遇 CAPTCHA、簡訊驗證碼、限流、付款畫面會立即自動停止交由您操作。
+      合規提醒：監測間隔支援自訂秒數（最低 15 秒＋隨機延遲），找到空位或遇 CAPTCHA、簡訊驗證碼、限流、付款畫面會立即自動停止交由您操作。
     </p>
   `;
 
@@ -561,6 +568,14 @@ export function createQuickSelectUI(
     });
   }
 
+  function syncMonitorWarnVisibility(): void {
+    const secInput = modalCard.querySelector<HTMLInputElement>('#ot-qs-monitor-seconds');
+    const warnEl = modalCard.querySelector<HTMLElement>('#ot-qs-monitor-warn');
+    if (!secInput || !warnEl) return;
+    const val = Number(secInput.value);
+    warnEl.style.display = Number.isFinite(val) && val < 60 ? 'block' : 'none';
+  }
+
   function populateModalFields(settings: QuickSelectSettings): void {
     const adultsInput = modalCard.querySelector<HTMLInputElement>('#ot-qs-adults');
     const kidsInput = modalCard.querySelector<HTMLInputElement>('#ot-qs-kids');
@@ -570,7 +585,7 @@ export function createQuickSelectUI(
     const fallbackAnyInput = modalCard.querySelector<HTMLInputElement>('#ot-qs-fallback-any-date');
     const seatsInput = modalCard.querySelector<HTMLTextAreaElement>('#ot-qs-seats');
     const timesInput = modalCard.querySelector<HTMLInputElement>('#ot-qs-times');
-    const monitorIntervalSel = modalCard.querySelector<HTMLSelectElement>('#ot-qs-monitor-interval');
+    const monitorSecInput = modalCard.querySelector<HTMLInputElement>('#ot-qs-monitor-seconds');
     const monitorSoundInput = modalCard.querySelector<HTMLInputElement>('#ot-qs-monitor-sound');
     const monitorNotifyInput = modalCard.querySelector<HTMLInputElement>('#ot-qs-monitor-notify');
     const autoTimeInput = modalCard.querySelector<HTMLInputElement>('#ot-qs-auto-time');
@@ -589,12 +604,7 @@ export function createQuickSelectUI(
     if (fallbackAnyInput) fallbackAnyInput.checked = settings.fallbackToAnyAvailableDate;
     if (seatsInput) seatsInput.value = settings.seatingPreferences.join('\n');
     if (timesInput) timesInput.value = settings.preferredTimes.join(', ');
-    if (monitorIntervalSel) {
-      const valStr = String(settings.monitorIntervalMinutes);
-      monitorIntervalSel.value = Array.from(monitorIntervalSel.options).some((o) => o.value === valStr)
-        ? valStr
-        : '3';
-    }
+    if (monitorSecInput) monitorSecInput.value = String(settings.monitorIntervalSeconds);
     if (monitorSoundInput) monitorSoundInput.checked = settings.monitorSoundEnabled;
     if (monitorNotifyInput) monitorNotifyInput.checked = settings.monitorNotifyEnabled;
     if (autoTimeInput) autoTimeInput.checked = settings.autoSelectFirstAvailableTime;
@@ -603,6 +613,7 @@ export function createQuickSelectUI(
 
     renderDateChips();
     syncDateModeVisibility();
+    syncMonitorWarnVisibility();
   }
 
   function readModalSettings(): QuickSelectSettings {
@@ -613,7 +624,7 @@ export function createQuickSelectUI(
     const fallbackAnyInput = modalCard.querySelector<HTMLInputElement>('#ot-qs-fallback-any-date');
     const seatsInput = modalCard.querySelector<HTMLTextAreaElement>('#ot-qs-seats');
     const timesInput = modalCard.querySelector<HTMLInputElement>('#ot-qs-times');
-    const monitorIntervalSel = modalCard.querySelector<HTMLSelectElement>('#ot-qs-monitor-interval');
+    const monitorSecInput = modalCard.querySelector<HTMLInputElement>('#ot-qs-monitor-seconds');
     const monitorSoundInput = modalCard.querySelector<HTMLInputElement>('#ot-qs-monitor-sound');
     const monitorNotifyInput = modalCard.querySelector<HTMLInputElement>('#ot-qs-monitor-notify');
     const autoTimeInput = modalCard.querySelector<HTMLInputElement>('#ot-qs-auto-time');
@@ -632,7 +643,7 @@ export function createQuickSelectUI(
       fallbackToAnyAvailableDate: Boolean(fallbackAnyInput?.checked ?? true),
       seatingPreferences: normalizeStringList(seatsInput?.value || ''),
       preferredTimes: normalizeStringList(timesInput?.value || '', []),
-      monitorIntervalMinutes: Number(monitorIntervalSel?.value ?? 3),
+      monitorIntervalSeconds: Number(monitorSecInput?.value ?? 60),
       monitorSoundEnabled: Boolean(monitorSoundInput?.checked ?? true),
       monitorNotifyEnabled: Boolean(monitorNotifyInput?.checked ?? true),
       autoSelectFirstAvailableTime: Boolean(autoTimeInput?.checked ?? true),
@@ -777,6 +788,17 @@ export function createQuickSelectUI(
     renderDateChips();
   });
 
+  modalCard.querySelector('#ot-qs-monitor-seconds')?.addEventListener('input', syncMonitorWarnVisibility);
+  modalCard.querySelectorAll<HTMLButtonElement>('.ot-qs-sec-preset').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const secInput = modalCard.querySelector<HTMLInputElement>('#ot-qs-monitor-seconds');
+      if (secInput && btn.dataset.sec) {
+        secInput.value = btn.dataset.sec;
+        syncMonitorWarnVisibility();
+      }
+    });
+  });
+
   modalCard.querySelector('#ot-qs-save-only')?.addEventListener('click', () => {
     const saved = readModalSettings();
     closeSettingsModal();
@@ -785,7 +807,7 @@ export function createQuickSelectUI(
         ? '只要有位置都可以'
         : saved.targetDates.join(' → ') || '未指定日期';
     showToast(
-      `✓ 設定已儲存：${saved.adults}大${saved.kids}小・${dateDesc}・每 ${saved.monitorIntervalMinutes} 分鐘提醒`,
+      `✓ 設定已儲存：${saved.adults}大${saved.kids}小・${dateDesc}・每 ${saved.monitorIntervalSeconds} 秒提醒`,
       'success'
     );
   });
