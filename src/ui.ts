@@ -1,0 +1,580 @@
+import {
+  INLINE_SELECTORS,
+  UI_ROOT_ATTR,
+  loadSettings,
+  normalizeStringList,
+  saveSettings,
+} from './config';
+import { isElementVisible, isOurUiElement } from './humanActions';
+import type { QuickSelectRunSummary, QuickSelectSettings, SelectorConfig } from './types';
+
+export const BAR_ID = 'ot-quickselect-bar';
+export const FLOAT_ROOT_ID = 'ot-quickselect-float-root';
+export const MODAL_ID = 'ot-quickselect-modal';
+export const TOAST_ID = 'ot-quickselect-toast';
+
+export interface AnchorDetectionResult {
+  mode: 'tm_root' | 'floating_anchor' | 'standalone';
+  anchorElement: HTMLElement | null;
+  insertBeforeElement?: HTMLElement | null;
+}
+
+/**
+ * 偵測頁面上既有的「一鍵填表 (Alt+Q)」按鈕或浮動容器：
+ * 1. Tampermonkey 版 OrderTable-QuickFill（#ordertable-tm-root）
+ * 2. Chrome 擴充功能版（#ordertable-quickfill-fab）
+ * 3. 任何文字含「一鍵填表」或「Alt+Q」的可見按鈕
+ */
+export function findQuickFillAnchor(
+  selectors: SelectorConfig = INLINE_SELECTORS
+): AnchorDetectionResult {
+  const { tmRootId, chromeFabId, buttonTextKeywords } = selectors.quickFillAnchors;
+
+  const tmRoot = document.getElementById(tmRootId);
+  if (tmRoot && isElementVisible(tmRoot)) {
+    const buttons = Array.from(tmRoot.querySelectorAll('button')).filter(
+      (btn) => !isOurUiElement(btn)
+    );
+    const fillBtn = buttons.find((btn) => {
+      const txt = (btn.textContent || '').trim();
+      return buttonTextKeywords.some((kw) => txt.includes(kw));
+    });
+    const fillBar =
+      fillBtn && fillBtn.parentElement && fillBtn.parentElement !== tmRoot
+        ? fillBtn.parentElement
+        : fillBtn ?? null;
+
+    return {
+      mode: 'tm_root',
+      anchorElement: tmRoot,
+      insertBeforeElement: fillBar,
+    };
+  }
+
+  const chromeFab = document.getElementById(chromeFabId);
+  if (chromeFab && !isOurUiElement(chromeFab) && isElementVisible(chromeFab)) {
+    return {
+      mode: 'floating_anchor',
+      anchorElement: chromeFab,
+    };
+  }
+
+  const allButtons = Array.from(document.querySelectorAll('button')).filter(
+    (btn) => !isOurUiElement(btn) && isElementVisible(btn)
+  );
+  const matchedBtn = allButtons.find((btn) => {
+    const txt = (btn.textContent || '').trim();
+    return buttonTextKeywords.some((kw) => txt.includes(kw));
+  });
+  if (matchedBtn) {
+    return {
+      mode: 'floating_anchor',
+      anchorElement: matchedBtn,
+    };
+  }
+
+  return {
+    mode: 'standalone',
+    anchorElement: null,
+  };
+}
+
+export interface QuickSelectUIController {
+  mountOrRelocate: () => AnchorDetectionResult;
+  openSettingsModal: () => void;
+  closeSettingsModal: () => void;
+  triggerQuickSelect: () => Promise<QuickSelectRunSummary | null>;
+  setButtonState: (text: string, color?: string, disabled?: boolean) => void;
+  showToast: (message: string, tone?: 'info' | 'success' | 'warn' | 'error') => void;
+  destroy: () => void;
+}
+
+const DEFAULT_BTN_LABEL = '⚡ 快速選位 (Alt+S)';
+const DEFAULT_BTN_BG = '#0d9488';
+
+export function createQuickSelectUI(
+  onExecute: (
+    settings: QuickSelectSettings,
+    onStatus: (msg: string) => void
+  ) => Promise<QuickSelectRunSummary>
+): QuickSelectUIController {
+  let isRunning = false;
+  let resetTimer: number | null = null;
+  let toastTimer: number | null = null;
+  let resizeObserver: ResizeObserver | null = null;
+  let trackedAnchor: HTMLElement | null = null;
+
+  // 建立操作列（與「一鍵填表 (Alt+Q)」同為膠囊按鈕 + 圓形設定鍵風格）
+  const bar = document.createElement('div');
+  bar.id = BAR_ID;
+  bar.setAttribute(UI_ROOT_ATTR, 'true');
+  Object.assign(bar.style, {
+    display: 'flex',
+    gap: '6px',
+    alignItems: 'center',
+    justifyContent: 'flex-end',
+    fontFamily: "'Segoe UI', 'Microsoft JhengHei', sans-serif",
+  });
+
+  const actionBtn = document.createElement('button');
+  actionBtn.type = 'button';
+  actionBtn.id = 'ot-quickselect-trigger';
+  actionBtn.textContent = DEFAULT_BTN_LABEL;
+  actionBtn.title = '單次手動觸發：依序選取人數、日期與偏好桌型（Alt+S）';
+  Object.assign(actionBtn.style, {
+    padding: '10px 14px',
+    borderRadius: '999px',
+    border: 'none',
+    background: DEFAULT_BTN_BG,
+    color: '#ffffff',
+    fontSize: '13px',
+    fontWeight: '700',
+    lineHeight: '1.2',
+    boxShadow: '0 6px 18px rgba(13, 148, 136, 0.34)',
+    cursor: 'pointer',
+    whiteSpace: 'nowrap',
+    transition: 'transform 0.12s ease, background 0.15s ease, opacity 0.15s ease',
+  });
+
+  actionBtn.addEventListener('mouseenter', () => {
+    if (!isRunning) actionBtn.style.transform = 'translateY(-1px)';
+  });
+  actionBtn.addEventListener('mouseleave', () => {
+    actionBtn.style.transform = 'translateY(0)';
+  });
+
+  const gearBtn = document.createElement('button');
+  gearBtn.type = 'button';
+  gearBtn.id = 'ot-quickselect-settings-btn';
+  gearBtn.textContent = '⚙️';
+  gearBtn.title = '設定快速選位條件（人數／日期／桌型）';
+  Object.assign(gearBtn.style, {
+    width: '38px',
+    height: '38px',
+    borderRadius: '999px',
+    border: '1px solid #cbd5e1',
+    background: '#ffffff',
+    color: '#0f172a',
+    fontSize: '15px',
+    lineHeight: '1',
+    boxShadow: '0 4px 12px rgba(15, 23, 42, 0.12)',
+    cursor: 'pointer',
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+  });
+
+  bar.appendChild(actionBtn);
+  bar.appendChild(gearBtn);
+
+  // 獨立懸浮容器（當沒有 #ordertable-tm-root 時使用，會動態對齊於 Chrome FAB 正上方）
+  const floatRoot = document.createElement('div');
+  floatRoot.id = FLOAT_ROOT_ID;
+  floatRoot.setAttribute(UI_ROOT_ATTR, 'true');
+  Object.assign(floatRoot.style, {
+    position: 'fixed',
+    right: '18px',
+    bottom: '18px',
+    zIndex: '2147483647',
+    display: 'flex',
+    flexDirection: 'column',
+    alignItems: 'flex-end',
+    gap: '8px',
+    fontFamily: "'Segoe UI', 'Microsoft JhengHei', sans-serif",
+  });
+
+  // 狀態提示 Toast（固定顯示於右下角按鈕組上方，不影響版面）
+  const toastEl = document.createElement('div');
+  toastEl.id = TOAST_ID;
+  toastEl.setAttribute(UI_ROOT_ATTR, 'true');
+  Object.assign(toastEl.style, {
+    position: 'fixed',
+    right: '18px',
+    bottom: '122px',
+    zIndex: '2147483647',
+    maxWidth: '340px',
+    padding: '10px 14px',
+    borderRadius: '10px',
+    background: '#0f172a',
+    color: '#f8fafc',
+    fontSize: '12.5px',
+    lineHeight: '1.45',
+    boxShadow: '0 10px 26px rgba(15, 23, 42, 0.25)',
+    fontFamily: "'Segoe UI', 'Microsoft JhengHei', sans-serif",
+    display: 'none',
+    whiteSpace: 'pre-line',
+  });
+
+  // 設定 Modal（使用無衝突欄位 id/placeholder，避免被 QuickFill 填表腳本誤判為聯絡人欄位）
+  const modalBackdrop = document.createElement('div');
+  modalBackdrop.id = MODAL_ID;
+  modalBackdrop.setAttribute(UI_ROOT_ATTR, 'true');
+  Object.assign(modalBackdrop.style, {
+    position: 'fixed',
+    inset: '0',
+    zIndex: '2147483647',
+    background: 'rgba(15, 23, 42, 0.42)',
+    display: 'none',
+    alignItems: 'center',
+    justifyContent: 'center',
+    padding: '16px',
+    fontFamily: "'Segoe UI', 'Microsoft JhengHei', sans-serif",
+  });
+
+  const modalCard = document.createElement('div');
+  Object.assign(modalCard.style, {
+    width: '100%',
+    maxWidth: '370px',
+    background: '#ffffff',
+    borderRadius: '14px',
+    border: '1px solid #cbd5e1',
+    padding: '18px',
+    boxShadow: '0 20px 50px rgba(15, 23, 42, 0.28)',
+    color: '#0f172a',
+    fontSize: '13px',
+  });
+
+  modalCard.innerHTML = `
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
+      <strong style="font-size:15px;color:#0f172a;">⚡ inline 快速選位設定</strong>
+      <button type="button" id="ot-qs-close" aria-label="關閉設定" style="border:none;background:transparent;font-size:18px;cursor:pointer;color:#64748b;line-height:1;">×</button>
+    </div>
+
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:10px;">
+      <div>
+        <label for="ot-qs-adults" style="display:block;font-size:12px;font-weight:600;margin-bottom:4px;color:#334155;">大人人數</label>
+        <input id="ot-qs-adults" type="number" min="1" max="20" style="width:100%;box-sizing:border-box;height:34px;padding:0 10px;border:1px solid #cbd5e1;border-radius:8px;font-size:13px;" />
+      </div>
+      <div>
+        <label for="ot-qs-kids" style="display:block;font-size:12px;font-weight:600;margin-bottom:4px;color:#334155;">小孩人數</label>
+        <input id="ot-qs-kids" type="number" min="0" max="20" style="width:100%;box-sizing:border-box;height:34px;padding:0 10px;border:1px solid #cbd5e1;border-radius:8px;font-size:13px;" />
+      </div>
+    </div>
+
+    <div style="margin-bottom:10px;">
+      <label for="ot-qs-date" style="display:block;font-size:12px;font-weight:600;margin-bottom:4px;color:#334155;">目標用餐日期（YYYY-MM-DD 或 2月6日）</label>
+      <input id="ot-qs-date" type="text" placeholder="2027-02-06" style="width:100%;box-sizing:border-box;height:34px;padding:0 10px;border:1px solid #cbd5e1;border-radius:8px;font-size:13px;" />
+    </div>
+
+    <div style="margin-bottom:10px;">
+      <label for="ot-qs-seats" style="display:block;font-size:12px;font-weight:600;margin-bottom:4px;color:#334155;">桌型偏好順序（每行一個，前者無空位自動備援下一個）</label>
+      <textarea id="ot-qs-seats" rows="3" placeholder="板前(吧台)座位&#10;一般座位" style="width:100%;box-sizing:border-box;padding:8px 10px;border:1px solid #cbd5e1;border-radius:8px;font-size:13px;resize:vertical;font-family:inherit;"></textarea>
+    </div>
+
+    <div style="margin-bottom:10px;">
+      <label for="ot-qs-times" style="display:block;font-size:12px;font-weight:600;margin-bottom:4px;color:#334155;">偏好時段（選填，逗號分隔如 18:00, 19:00；留空不選時段）</label>
+      <input id="ot-qs-times" type="text" placeholder="留空僅選人數、日期與桌型" style="width:100%;box-sizing:border-box;height:34px;padding:0 10px;border:1px solid #cbd5e1;border-radius:8px;font-size:13px;" />
+    </div>
+
+    <div style="display:flex;flex-direction:column;gap:6px;margin-bottom:14px;font-size:12px;color:#334155;">
+      <label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
+        <input id="ot-qs-human-pace" type="checkbox" /> 啟用貼近人類操作節奏（平滑捲動＋自然停頓）
+      </label>
+      <label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
+        <input id="ot-qs-highlight" type="checkbox" /> 操作目標元素時顯示藍色外框提示
+      </label>
+    </div>
+
+    <div style="display:grid;grid-template-columns:1fr 1.2fr;gap:8px;">
+      <button type="button" id="ot-qs-save-only" style="height:36px;border:1px solid #cbd5e1;border-radius:8px;background:#f8fafc;color:#0f172a;font-weight:600;cursor:pointer;font-size:13px;">僅儲存設定</button>
+      <button type="button" id="ot-qs-save-run" style="height:36px;border:none;border-radius:8px;background:#0d9488;color:#ffffff;font-weight:700;cursor:pointer;font-size:13px;">儲存並立即選位</button>
+    </div>
+
+    <p style="margin:10px 0 0;font-size:11px;color:#64748b;line-height:1.45;">
+      合規提醒：僅單次手動點擊觸發，絕不自動輪詢搶位；遇 CAPTCHA、簡訊驗證碼或付訂金步驟會立即停止交由您操作。
+    </p>
+  `;
+
+  modalBackdrop.appendChild(modalCard);
+
+  function ensureOverlaysAttached(): void {
+    if (!document.body) return;
+    if (!toastEl.isConnected) {
+      document.body.appendChild(toastEl);
+    }
+    if (!modalBackdrop.isConnected) {
+      document.body.appendChild(modalBackdrop);
+    }
+  }
+
+  function syncFloatingPosition(anchor: HTMLElement | null): void {
+    if (!anchor || !anchor.isConnected) {
+      floatRoot.style.right = '18px';
+      floatRoot.style.bottom = '18px';
+      return;
+    }
+
+    const rect = anchor.getBoundingClientRect();
+    if (rect.width === 0 && rect.height === 0) {
+      floatRoot.style.right = '18px';
+      floatRoot.style.bottom = '68px';
+      return;
+    }
+
+    const bottomPx = Math.max(66, Math.round(window.innerHeight - rect.top + 8));
+    const rightPx = Math.max(18, Math.round(window.innerWidth - rect.right));
+    floatRoot.style.bottom = `${bottomPx}px`;
+    floatRoot.style.right = `${rightPx}px`;
+    toastEl.style.bottom = `${bottomPx + 54}px`;
+  }
+
+  function attachAnchorResizeTracking(anchor: HTMLElement | null): void {
+    if (trackedAnchor === anchor) return;
+    if (resizeObserver) {
+      resizeObserver.disconnect();
+      resizeObserver = null;
+    }
+    trackedAnchor = anchor;
+    if (anchor && typeof ResizeObserver === 'function') {
+      resizeObserver = new ResizeObserver(() => {
+        if (floatRoot.isConnected) {
+          syncFloatingPosition(anchor);
+        }
+      });
+      resizeObserver.observe(anchor);
+    }
+  }
+
+  function mountOrRelocate(): AnchorDetectionResult {
+    ensureOverlaysAttached();
+    const detected = findQuickFillAnchor();
+
+    if (detected.mode === 'tm_root' && detected.anchorElement) {
+      // 直接插入到 #ordertable-tm-root 內、緊貼「一鍵填表 (Alt+Q)」按鈕列正上方
+      if (floatRoot.isConnected) {
+        floatRoot.remove();
+      }
+      attachAnchorResizeTracking(null);
+
+      const targetParent = detected.anchorElement;
+      const beforeEl = detected.insertBeforeElement ?? null;
+      const alreadyInRightPlace =
+        bar.parentElement === targetParent &&
+        (beforeEl ? bar.nextElementSibling === beforeEl : targetParent.lastElementChild === bar);
+
+      if (!alreadyInRightPlace) {
+        if (beforeEl && beforeEl.parentElement === targetParent) {
+          targetParent.insertBefore(bar, beforeEl);
+        } else {
+          targetParent.appendChild(bar);
+        }
+      }
+      toastEl.style.bottom = '122px';
+      return detected;
+    }
+
+    // 使用獨立浮動容器（對齊於 Chrome FAB 正上方，或右下角獨立顯示）
+    if (bar.parentElement !== floatRoot) {
+      floatRoot.appendChild(bar);
+    }
+    if (!floatRoot.isConnected && document.body) {
+      document.body.appendChild(floatRoot);
+    }
+    syncFloatingPosition(detected.anchorElement);
+    attachAnchorResizeTracking(detected.anchorElement);
+    return detected;
+  }
+
+  function setButtonState(text: string, color = DEFAULT_BTN_BG, disabled = false): void {
+    actionBtn.textContent = text;
+    actionBtn.style.background = color;
+    actionBtn.disabled = disabled;
+    actionBtn.style.opacity = disabled ? '0.88' : '1';
+    actionBtn.style.cursor = disabled ? 'wait' : 'pointer';
+  }
+
+  function scheduleButtonReset(delayMs = 3000): void {
+    if (resetTimer !== null) window.clearTimeout(resetTimer);
+    resetTimer = window.setTimeout(() => {
+      if (!isRunning) {
+        setButtonState(DEFAULT_BTN_LABEL, DEFAULT_BTN_BG, false);
+      }
+    }, delayMs);
+  }
+
+  function showToast(message: string, tone: 'info' | 'success' | 'warn' | 'error' = 'info'): void {
+    ensureOverlaysAttached();
+    const bgMap = {
+      info: '#0f172a',
+      success: '#14532d',
+      warn: '#92400e',
+      error: '#991b1b',
+    };
+    toastEl.textContent = message;
+    toastEl.style.background = bgMap[tone];
+    toastEl.style.display = 'block';
+
+    if (toastTimer !== null) window.clearTimeout(toastTimer);
+    toastTimer = window.setTimeout(() => {
+      toastEl.style.display = 'none';
+    }, 5200);
+  }
+
+  function populateModalFields(settings: QuickSelectSettings): void {
+    const adultsInput = modalCard.querySelector<HTMLInputElement>('#ot-qs-adults');
+    const kidsInput = modalCard.querySelector<HTMLInputElement>('#ot-qs-kids');
+    const dateInput = modalCard.querySelector<HTMLInputElement>('#ot-qs-date');
+    const seatsInput = modalCard.querySelector<HTMLTextAreaElement>('#ot-qs-seats');
+    const timesInput = modalCard.querySelector<HTMLInputElement>('#ot-qs-times');
+    const paceInput = modalCard.querySelector<HTMLInputElement>('#ot-qs-human-pace');
+    const highlightInput = modalCard.querySelector<HTMLInputElement>('#ot-qs-highlight');
+
+    if (adultsInput) adultsInput.value = String(settings.adults);
+    if (kidsInput) kidsInput.value = String(settings.kids);
+    if (dateInput) dateInput.value = settings.targetDate;
+    if (seatsInput) seatsInput.value = settings.seatingPreferences.join('\n');
+    if (timesInput) timesInput.value = settings.preferredTimes.join(', ');
+    if (paceInput) paceInput.checked = settings.humanPace;
+    if (highlightInput) highlightInput.checked = settings.highlightTarget;
+  }
+
+  function readModalSettings(): QuickSelectSettings {
+    const adultsInput = modalCard.querySelector<HTMLInputElement>('#ot-qs-adults');
+    const kidsInput = modalCard.querySelector<HTMLInputElement>('#ot-qs-kids');
+    const dateInput = modalCard.querySelector<HTMLInputElement>('#ot-qs-date');
+    const seatsInput = modalCard.querySelector<HTMLTextAreaElement>('#ot-qs-seats');
+    const timesInput = modalCard.querySelector<HTMLInputElement>('#ot-qs-times');
+    const paceInput = modalCard.querySelector<HTMLInputElement>('#ot-qs-human-pace');
+    const highlightInput = modalCard.querySelector<HTMLInputElement>('#ot-qs-highlight');
+
+    return saveSettings({
+      adults: Number(adultsInput?.value ?? 2),
+      kids: Number(kidsInput?.value ?? 0),
+      targetDate: (dateInput?.value || '').trim(),
+      seatingPreferences: normalizeStringList(seatsInput?.value || ''),
+      preferredTimes: normalizeStringList(timesInput?.value || '', []),
+      humanPace: Boolean(paceInput?.checked ?? true),
+      highlightTarget: Boolean(highlightInput?.checked ?? true),
+    });
+  }
+
+  function openSettingsModal(): void {
+    ensureOverlaysAttached();
+    populateModalFields(loadSettings());
+    modalBackdrop.style.display = 'flex';
+  }
+
+  function closeSettingsModal(): void {
+    modalBackdrop.style.display = 'none';
+  }
+
+  async function triggerQuickSelect(): Promise<QuickSelectRunSummary | null> {
+    if (isRunning) return null;
+    isRunning = true;
+    if (resetTimer !== null) {
+      window.clearTimeout(resetTimer);
+      resetTimer = null;
+    }
+
+    const settings = loadSettings();
+    setButtonState('⏳ 開始快速選位...', '#0369a1', true);
+
+    try {
+      const summary = await onExecute(settings, (statusMsg) => {
+        setButtonState(statusMsg, '#0369a1', true);
+      });
+
+      const detailLines = summary.steps
+        .filter((s) => s.status !== 'skipped')
+        .map((s) => {
+          const icon =
+            s.status === 'success'
+              ? '✓'
+              : s.status === 'fallback'
+                ? '↪'
+                : s.status === 'blocked'
+                  ? '🛑'
+                  : '⚠️';
+          return `${icon} ${s.detail}`;
+        })
+        .join('\n');
+
+      if (summary.blocked) {
+        setButtonState(summary.headline, '#b91c1c', false);
+        showToast(detailLines || summary.blockerReason || summary.headline, 'error');
+      } else if (summary.ok) {
+        setButtonState(summary.headline, '#15803d', false);
+        showToast(detailLines || summary.headline, 'success');
+      } else {
+        setButtonState(summary.headline, '#b45309', false);
+        showToast(detailLines || summary.headline, 'warn');
+      }
+
+      scheduleButtonReset(3600);
+      return summary;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setButtonState('⚠️ 選位發生錯誤', '#b91c1c', false);
+      showToast(`執行失敗：${msg}`, 'error');
+      scheduleButtonReset(3600);
+      return null;
+    } finally {
+      isRunning = false;
+    }
+  }
+
+  // 事件綁定
+  actionBtn.addEventListener('click', () => {
+    void triggerQuickSelect();
+  });
+  gearBtn.addEventListener('click', openSettingsModal);
+
+  modalCard.querySelector('#ot-qs-close')?.addEventListener('click', closeSettingsModal);
+  modalBackdrop.addEventListener('click', (e) => {
+    if (e.target === modalBackdrop) closeSettingsModal();
+  });
+
+  modalCard.querySelector('#ot-qs-save-only')?.addEventListener('click', () => {
+    const saved = readModalSettings();
+    closeSettingsModal();
+    showToast(
+      `✓ 設定已儲存：${saved.adults}大${saved.kids}小・${saved.targetDate}・${saved.seatingPreferences.join(' → ')}`,
+      'success'
+    );
+  });
+
+  modalCard.querySelector('#ot-qs-save-run')?.addEventListener('click', () => {
+    readModalSettings();
+    closeSettingsModal();
+    void triggerQuickSelect();
+  });
+
+  const handleResize = () => {
+    if (floatRoot.isConnected) {
+      syncFloatingPosition(trackedAnchor);
+    }
+  };
+  window.addEventListener('resize', handleResize);
+
+  const handleKeydown = (e: KeyboardEvent) => {
+    if (e.key === 'Escape' && modalBackdrop.style.display === 'flex') {
+      closeSettingsModal();
+      return;
+    }
+    if (e.altKey && (e.key === 's' || e.key === 'S')) {
+      e.preventDefault();
+      void triggerQuickSelect();
+    }
+  };
+  window.addEventListener('keydown', handleKeydown);
+
+  return {
+    mountOrRelocate,
+    openSettingsModal,
+    closeSettingsModal,
+    triggerQuickSelect,
+    setButtonState,
+    showToast,
+    destroy: () => {
+      if (resetTimer !== null) window.clearTimeout(resetTimer);
+      if (toastTimer !== null) window.clearTimeout(toastTimer);
+      if (resizeObserver) resizeObserver.disconnect();
+      window.removeEventListener('resize', handleResize);
+      window.removeEventListener('keydown', handleKeydown);
+      bar.remove();
+      floatRoot.remove();
+      toastEl.remove();
+      modalBackdrop.remove();
+    },
+  };
+}

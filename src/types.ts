@@ -1,0 +1,122 @@
+export interface QuickSelectSettings {
+  /** 用餐大人數（例：2） */
+  adults: number;
+  /** 用餐小孩數（例：0） */
+  kids: number;
+  /** 目標日期，建議 ISO 格式 YYYY-MM-DD（例：2027-02-06），亦相容 "2月6日" */
+  targetDate: string;
+  /** 桌型偏好順序，由高到低；若前項不可選則自動備援下一項 */
+  seatingPreferences: string[];
+  /** 可選：偏好時段清單（例：["18:00", "18:30"]）；留空則只選人數、日期與桌型 */
+  preferredTimes: string[];
+  /** 是否啟用貼近人類的自然操作間隔與逐字輸入節奏 */
+  humanPace: boolean;
+  /** 點擊或選取前是否顯示藍色外框可視化提示 */
+  highlightTarget: boolean;
+  /** 跨月翻頁最大步數上限（防止異常頁面無窮翻月） */
+  maxMonthSteps: number;
+}
+
+export interface SafetyBlockerResult {
+  blocked: boolean;
+  category?: 'captcha' | 'otp' | 'payment';
+  reason?: string;
+  element?: Element | null;
+}
+
+export type StepStatus = 'success' | 'fallback' | 'skipped' | 'not_found' | 'blocked';
+
+export interface StepResult {
+  step: 'safety' | 'adults' | 'kids' | 'date' | 'seating' | 'time';
+  status: StepStatus;
+  detail: string;
+  matchedText?: string;
+}
+
+export interface QuickSelectRunSummary {
+  ok: boolean;
+  blocked: boolean;
+  blockerReason?: string;
+  steps: StepResult[];
+  headline: string;
+}
+
+export interface SelectorConfig {
+  /** 既有「一鍵填表 (Alt+Q)」浮動列／按鈕偵測規則 */
+  quickFillAnchors: {
+    tmRootId: string;
+    chromeFabId: string;
+    buttonTextKeywords: string[];
+  };
+  /** 大人人數選擇器（原生 select 或自訂觸發按鈕） */
+  adultSelectors: string[];
+  /** 小孩人數選擇器（原生 select 或自訂觸發按鈕） */
+  kidSelectors: string[];
+  /** 日期選擇器觸發按鈕 */
+  datePickerTriggers: string[];
+  /** 日曆容器 */
+  calendarContainers: string[];
+  /** 日曆目前月份標題 */
+  calendarMonthHeaders: string[];
+  /** 日曆下個月按鈕 */
+  calendarNextMonthButtons: string[];
+  /** 日曆上個月按鈕 */
+  calendarPrevMonthButtons: string[];
+  /** 日曆日期儲存格 */
+  calendarDayCells: string[];
+  /** 桌型／座位區塊或選項按鈕 */
+  seatingOptionSelectors: string[];
+  /** 時段按鈕（僅當使用者有填寫 preferredTimes 時使用） */
+  timeSlotSelectors: string[];
+  /** 代表不可選／客滿／售罄的文字關鍵字 */
+  unavailableKeywords: string[];
+}
+
+export interface ParsedTargetDate {
+  raw: string;
+  year: number | null;
+  month: number;
+  day: number;
+  isoDate: string | null;
+  labelPatterns: string[];
+}
+
+export interface DebugApi {
+  version: string;
+  getSettings: () => QuickSelectSettings;
+  saveSettings: (partial: Partial<QuickSelectSettings>) => QuickSelectSettings;
+  getSelectors: () => SelectorConfig;
+  detectSafetyBlocker: () => SafetyBlockerResult;
+  findAnchor: () => {
+    mode: 'tm_root' | 'floating_anchor' | 'standalone';
+    anchorElement: HTMLElement | null;
+  };
+  inspectElements: () => {
+    adultControl: HTMLElement | null;
+    kidControl: HTMLElement | null;
+    dateTrigger: HTMLElement | null;
+    calendarVisible: boolean;
+    seatingCandidates: Array<{ text: string; available: boolean; element: HTMLElement }>;
+  };
+  humanActions: {
+    humanClick: (el: HTMLElement) => Promise<void>;
+    humanType: (el: HTMLInputElement | HTMLTextAreaElement, value: string) => Promise<void>;
+    humanSelect: (
+      el: HTMLSelectElement,
+      matcher: (opt: HTMLOptionElement) => boolean
+    ) => Promise<{ selected: boolean; label?: string; value?: string }>;
+  };
+  runQuickSelect: () => Promise<QuickSelectRunSummary>;
+}
+
+declare global {
+  const __APP_VERSION__: string | undefined;
+
+  function GM_getValue<T = unknown>(key: string, defaultValue?: T): T;
+  function GM_setValue(key: string, value: unknown): void;
+  function GM_registerMenuCommand(name: string, callback: () => void): void;
+
+  interface Window {
+    __INLINE_QUICK_SELECT__?: DebugApi;
+  }
+}
