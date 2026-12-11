@@ -27,11 +27,19 @@ export interface QuickSelectSettings {
   highlightTarget: boolean;
   /** 跨月翻頁最大步數上限（防止異常頁面無窮翻月） */
   maxMonthSteps: number;
+  /** 長間隔空位監測基準分鐘數（最低強制 2 分鐘，實際會加上 0–35% 隨機抖動） */
+  monitorIntervalMinutes: number;
+  /** 監測找到空位時是否播放提醒音效 */
+  monitorSoundEnabled: boolean;
+  /** 監測找到空位時是否發送桌面通知 */
+  monitorNotifyEnabled: boolean;
+  /** 單次啟動長間隔監測最多檢查次數上限（防止忘記關分頁無限執行） */
+  monitorMaxChecks: number;
 }
 
 export interface SafetyBlockerResult {
   blocked: boolean;
-  category?: 'captcha' | 'otp' | 'payment';
+  category?: 'captcha' | 'otp' | 'payment' | 'rate_limit';
   reason?: string;
   element?: Element | null;
 }
@@ -134,6 +142,13 @@ declare global {
   function GM_getValue<T = unknown>(key: string, defaultValue?: T): T;
   function GM_setValue(key: string, value: unknown): void;
   function GM_registerMenuCommand(name: string, callback: () => void): void;
+  function GM_notification(details: {
+    title?: string;
+    text: string;
+    silent?: boolean;
+    timeout?: number;
+    onclick?: () => void;
+  }): void;
 
   interface Window {
     __INLINE_QUICK_SELECT__?: DebugApi;

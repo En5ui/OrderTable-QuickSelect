@@ -6,6 +6,8 @@ import {
   saveSettings,
 } from './config';
 import { isElementVisible, isOurUiElement } from './humanActions';
+import { formatCountdownMmSs, type MonitorStateSnapshot } from './monitor';
+import { playFoundAlertSound, unlockAudio } from './soundAlert';
 import type { QuickSelectRunSummary, QuickSelectSettings, SelectorConfig } from './types';
 
 export const BAR_ID = 'ot-quickselect-bar';
@@ -85,6 +87,7 @@ export interface QuickSelectUIController {
   closeSettingsModal: () => void;
   triggerQuickSelect: () => Promise<QuickSelectRunSummary | null>;
   setButtonState: (text: string, color?: string, disabled?: boolean) => void;
+  updateMonitorState: (snapshot: MonitorStateSnapshot) => void;
   showToast: (message: string, tone?: 'info' | 'success' | 'warn' | 'error') => void;
   destroy: () => void;
 }
@@ -96,7 +99,8 @@ export function createQuickSelectUI(
   onExecute: (
     settings: QuickSelectSettings,
     onStatus: (msg: string) => void
-  ) => Promise<QuickSelectRunSummary>
+  ) => Promise<QuickSelectRunSummary>,
+  onToggleMonitor?: () => Promise<void>
 ): QuickSelectUIController {
   let isRunning = false;
   let resetTimer: number | null = null;
@@ -114,6 +118,26 @@ export function createQuickSelectUI(
     alignItems: 'center',
     justifyContent: 'flex-end',
     fontFamily: "'Segoe UI', 'Microsoft JhengHei', sans-serif",
+  });
+
+  const monitorBtn = document.createElement('button');
+  monitorBtn.type = 'button';
+  monitorBtn.id = 'ot-quickselect-monitor-btn';
+  monitorBtn.textContent = '🔔 長間隔提醒';
+  monitorBtn.title = '溫和長間隔監測空位（最低 2 分鐘＋隨機延遲），找到後發聲音提醒並自動停止';
+  Object.assign(monitorBtn.style, {
+    padding: '10px 12px',
+    borderRadius: '999px',
+    border: 'none',
+    background: '#475569',
+    color: '#ffffff',
+    fontSize: '12.5px',
+    fontWeight: '700',
+    lineHeight: '1.2',
+    boxShadow: '0 6px 16px rgba(15, 23, 42, 0.24)',
+    cursor: 'pointer',
+    whiteSpace: 'nowrap',
+    transition: 'transform 0.12s ease, background 0.15s ease',
   });
 
   const actionBtn = document.createElement('button');
@@ -147,7 +171,7 @@ export function createQuickSelectUI(
   gearBtn.type = 'button';
   gearBtn.id = 'ot-quickselect-settings-btn';
   gearBtn.textContent = '⚙️';
-  gearBtn.title = '設定快速選位條件（人數／日期／桌型）';
+  gearBtn.title = '設定快速選位條件（人數／日期／桌型／長間隔提醒）';
   Object.assign(gearBtn.style, {
     width: '38px',
     height: '38px',
@@ -164,6 +188,7 @@ export function createQuickSelectUI(
     justifyContent: 'center',
   });
 
+  bar.appendChild(monitorBtn);
   bar.appendChild(actionBtn);
   bar.appendChild(gearBtn);
 
@@ -294,6 +319,31 @@ export function createQuickSelectUI(
       <input id="ot-qs-times" type="text" placeholder="留空時若勾選下方選項會自動挑第一個可訂時段" style="width:100%;box-sizing:border-box;height:34px;padding:0 10px;border:1px solid #cbd5e1;border-radius:8px;font-size:13px;" />
     </div>
 
+    <div style="margin-bottom:12px;padding:10px;border:1px solid #e2e8f0;border-radius:10px;background:#f8fafc;">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+        <span style="font-size:12px;font-weight:700;color:#0f172a;">🔔 長間隔空位提醒（防風控低頻模式）</span>
+        <button type="button" id="ot-qs-test-sound" style="height:26px;padding:0 8px;border:1px solid #cbd5e1;border-radius:6px;background:#ffffff;color:#0f172a;font-size:11.5px;font-weight:600;cursor:pointer;">🔊 試聽音效</button>
+      </div>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:6px;align-items:center;">
+        <label for="ot-qs-monitor-interval" style="font-size:12px;color:#334155;">檢查間隔（最低 2 分鐘）</label>
+        <select id="ot-qs-monitor-interval" style="height:30px;padding:0 8px;border:1px solid #cbd5e1;border-radius:6px;font-size:12px;background:#ffffff;">
+          <option value="2">每 2 分鐘 (+隨機延遲)</option>
+          <option value="3">每 3 分鐘 (建議)</option>
+          <option value="5">每 5 分鐘 (+隨機延遲)</option>
+          <option value="10">每 10 分鐘 (+隨機延遲)</option>
+          <option value="15">每 15 分鐘 (+隨機延遲)</option>
+        </select>
+      </div>
+      <div style="display:flex;flex-direction:column;gap:4px;font-size:12px;color:#334155;">
+        <label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
+          <input id="ot-qs-monitor-sound" type="checkbox" /> 找到空位時播放提醒音效並自動停止監測
+        </label>
+        <label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
+          <input id="ot-qs-monitor-notify" type="checkbox" /> 找到空位時發送桌面通知（背景分頁也能收到）
+        </label>
+      </div>
+    </div>
+
     <div style="display:flex;flex-direction:column;gap:6px;margin-bottom:14px;font-size:12px;color:#334155;">
       <label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
         <input id="ot-qs-auto-time" type="checkbox" /> 未指定時段或指定時段已滿時，自動選擇第一個可訂時段
@@ -312,7 +362,7 @@ export function createQuickSelectUI(
     </div>
 
     <p style="margin:10px 0 0;font-size:11px;color:#64748b;line-height:1.45;">
-      合規提醒：僅單次手動點擊觸發，絕不自動輪詢搶位；遇 CAPTCHA、簡訊驗證碼或付訂金步驟會立即停止交由您操作。
+      合規提醒：長間隔監測強制 ≥ 2 分鐘並加上隨機延遲，找到空位或遇 CAPTCHA、簡訊驗證碼、限流、付款畫面會立即自動停止交由您操作。
     </p>
   `;
 
@@ -520,6 +570,9 @@ export function createQuickSelectUI(
     const fallbackAnyInput = modalCard.querySelector<HTMLInputElement>('#ot-qs-fallback-any-date');
     const seatsInput = modalCard.querySelector<HTMLTextAreaElement>('#ot-qs-seats');
     const timesInput = modalCard.querySelector<HTMLInputElement>('#ot-qs-times');
+    const monitorIntervalSel = modalCard.querySelector<HTMLSelectElement>('#ot-qs-monitor-interval');
+    const monitorSoundInput = modalCard.querySelector<HTMLInputElement>('#ot-qs-monitor-sound');
+    const monitorNotifyInput = modalCard.querySelector<HTMLInputElement>('#ot-qs-monitor-notify');
     const autoTimeInput = modalCard.querySelector<HTMLInputElement>('#ot-qs-auto-time');
     const paceInput = modalCard.querySelector<HTMLInputElement>('#ot-qs-human-pace');
     const highlightInput = modalCard.querySelector<HTMLInputElement>('#ot-qs-highlight');
@@ -536,6 +589,14 @@ export function createQuickSelectUI(
     if (fallbackAnyInput) fallbackAnyInput.checked = settings.fallbackToAnyAvailableDate;
     if (seatsInput) seatsInput.value = settings.seatingPreferences.join('\n');
     if (timesInput) timesInput.value = settings.preferredTimes.join(', ');
+    if (monitorIntervalSel) {
+      const valStr = String(settings.monitorIntervalMinutes);
+      monitorIntervalSel.value = Array.from(monitorIntervalSel.options).some((o) => o.value === valStr)
+        ? valStr
+        : '3';
+    }
+    if (monitorSoundInput) monitorSoundInput.checked = settings.monitorSoundEnabled;
+    if (monitorNotifyInput) monitorNotifyInput.checked = settings.monitorNotifyEnabled;
     if (autoTimeInput) autoTimeInput.checked = settings.autoSelectFirstAvailableTime;
     if (paceInput) paceInput.checked = settings.humanPace;
     if (highlightInput) highlightInput.checked = settings.highlightTarget;
@@ -552,6 +613,9 @@ export function createQuickSelectUI(
     const fallbackAnyInput = modalCard.querySelector<HTMLInputElement>('#ot-qs-fallback-any-date');
     const seatsInput = modalCard.querySelector<HTMLTextAreaElement>('#ot-qs-seats');
     const timesInput = modalCard.querySelector<HTMLInputElement>('#ot-qs-times');
+    const monitorIntervalSel = modalCard.querySelector<HTMLSelectElement>('#ot-qs-monitor-interval');
+    const monitorSoundInput = modalCard.querySelector<HTMLInputElement>('#ot-qs-monitor-sound');
+    const monitorNotifyInput = modalCard.querySelector<HTMLInputElement>('#ot-qs-monitor-notify');
     const autoTimeInput = modalCard.querySelector<HTMLInputElement>('#ot-qs-auto-time');
     const paceInput = modalCard.querySelector<HTMLInputElement>('#ot-qs-human-pace');
     const highlightInput = modalCard.querySelector<HTMLInputElement>('#ot-qs-highlight');
@@ -568,10 +632,38 @@ export function createQuickSelectUI(
       fallbackToAnyAvailableDate: Boolean(fallbackAnyInput?.checked ?? true),
       seatingPreferences: normalizeStringList(seatsInput?.value || ''),
       preferredTimes: normalizeStringList(timesInput?.value || '', []),
+      monitorIntervalMinutes: Number(monitorIntervalSel?.value ?? 3),
+      monitorSoundEnabled: Boolean(monitorSoundInput?.checked ?? true),
+      monitorNotifyEnabled: Boolean(monitorNotifyInput?.checked ?? true),
       autoSelectFirstAvailableTime: Boolean(autoTimeInput?.checked ?? true),
       humanPace: Boolean(paceInput?.checked ?? true),
       highlightTarget: Boolean(highlightInput?.checked ?? true),
     });
+  }
+
+  function updateMonitorState(snapshot: MonitorStateSnapshot): void {
+    if (!snapshot.active) {
+      if (snapshot.phase === 'found') {
+        monitorBtn.textContent = '🎉 已找到空位';
+        monitorBtn.style.background = '#15803d';
+        window.setTimeout(() => {
+          monitorBtn.textContent = '🔔 長間隔提醒';
+          monitorBtn.style.background = '#475569';
+        }, 6000);
+      } else {
+        monitorBtn.textContent = '🔔 長間隔提醒';
+        monitorBtn.style.background = '#475569';
+      }
+      return;
+    }
+
+    if (snapshot.phase === 'checking') {
+      monitorBtn.textContent = `⏳ 檢查中 (${snapshot.checksDone + 1}/${snapshot.maxChecks})`;
+      monitorBtn.style.background = '#0369a1';
+    } else if (snapshot.phase === 'waiting') {
+      monitorBtn.textContent = `🔔 監測中 ${formatCountdownMmSs(snapshot.remainingMs)} (按停)`;
+      monitorBtn.style.background = '#b45309';
+    }
   }
 
   function openSettingsModal(): void {
@@ -640,6 +732,11 @@ export function createQuickSelectUI(
   }
 
   // 事件綁定
+  monitorBtn.addEventListener('click', () => {
+    if (onToggleMonitor) {
+      void onToggleMonitor();
+    }
+  });
   actionBtn.addEventListener('click', () => {
     void triggerQuickSelect();
   });
@@ -652,6 +749,17 @@ export function createQuickSelectUI(
 
   modalCard.querySelector('#ot-qs-mode-specific')?.addEventListener('change', syncDateModeVisibility);
   modalCard.querySelector('#ot-qs-mode-any')?.addEventListener('change', syncDateModeVisibility);
+
+  modalCard.querySelector('#ot-qs-test-sound')?.addEventListener('click', () => {
+    void (async () => {
+      await unlockAudio();
+      const ok = await playFoundAlertSound(1);
+      showToast(
+        ok ? '🔊 已播放提醒音效（找到空位時會播放兩輪並發送桌面通知）' : '⚠️ 瀏覽器目前封鎖音效，請確認分頁未靜音',
+        ok ? 'info' : 'warn'
+      );
+    })();
+  });
 
   modalCard.querySelector('#ot-qs-add-date')?.addEventListener('click', () => {
     const picker = modalCard.querySelector<HTMLInputElement>('#ot-qs-date-picker');
@@ -677,7 +785,7 @@ export function createQuickSelectUI(
         ? '只要有位置都可以'
         : saved.targetDates.join(' → ') || '未指定日期';
     showToast(
-      `✓ 設定已儲存：${saved.adults}大${saved.kids}小・${dateDesc}・${saved.seatingPreferences.join(' → ')}`,
+      `✓ 設定已儲存：${saved.adults}大${saved.kids}小・${dateDesc}・每 ${saved.monitorIntervalMinutes} 分鐘提醒`,
       'success'
     );
   });
@@ -713,6 +821,7 @@ export function createQuickSelectUI(
     closeSettingsModal,
     triggerQuickSelect,
     setButtonState,
+    updateMonitorState,
     showToast,
     destroy: () => {
       if (resetTimer !== null) window.clearTimeout(resetTimer);

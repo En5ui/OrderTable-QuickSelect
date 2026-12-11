@@ -1,14 +1,15 @@
 // ==UserScript==
 // @name         OrderTable inline 快速選位助手 (QuickSelect)
 // @namespace    https://github.com/En5ui/OrderTable-QuickSelect
-// @version      1.2.0
-// @description  在 inline 線上訂位頁面的「一鍵填表 (Alt+Q)」正上方新增單次手動觸發「⚡ 快速選位」按鈕，以貼近人類操作節奏依序選取大人／小孩人數、目標日期（支援跨月切換）與優先／備援桌型。絕不自動輪詢刷單或繞過任何驗證。
+// @version      1.3.0
+// @description  在 inline 線上訂位頁面的「一鍵填表 (Alt+Q)」正上方新增「⚡ 快速選位」與溫和長間隔空位提醒按鈕，以貼近人類操作節奏選取人數、複選／不限日期、桌型備援與用餐時段，找到空位立即播放提醒音效與桌面通知。絕不繞過驗證或高頻刷單。
 // @author       En5ui
 // @match        https://inline.app/booking/*
 // @match        https://*.inline.app/booking/*
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @grant        GM_registerMenuCommand
+// @grant        GM_notification
 // @updateURL    https://raw.githubusercontent.com/En5ui/OrderTable-QuickSelect/main/src/userscript.user.js
 // @downloadURL  https://raw.githubusercontent.com/En5ui/OrderTable-QuickSelect/main/src/userscript.user.js
 // @run-at       document-idle
@@ -32,7 +33,11 @@
     autoSelectFirstAvailableTime: true,
     humanPace: true,
     highlightTarget: true,
-    maxMonthSteps: 12
+    maxMonthSteps: 12,
+    monitorIntervalMinutes: 3,
+    monitorSoundEnabled: true,
+    monitorNotifyEnabled: true,
+    monitorMaxChecks: 40
   };
   var INLINE_SELECTORS = {
     quickFillAnchors: {
@@ -230,7 +235,17 @@
       autoSelectFirstAvailableTime: typeof source.autoSelectFirstAvailableTime === "boolean" ? source.autoSelectFirstAvailableTime : DEFAULT_SETTINGS.autoSelectFirstAvailableTime,
       humanPace: typeof source.humanPace === "boolean" ? source.humanPace : DEFAULT_SETTINGS.humanPace,
       highlightTarget: typeof source.highlightTarget === "boolean" ? source.highlightTarget : DEFAULT_SETTINGS.highlightTarget,
-      maxMonthSteps: clampInt(source.maxMonthSteps, 1, 24, DEFAULT_SETTINGS.maxMonthSteps)
+      maxMonthSteps: clampInt(source.maxMonthSteps, 1, 24, DEFAULT_SETTINGS.maxMonthSteps),
+      // 嚴格強制長間隔：最低 2 分鐘（120 秒），最高 30 分鐘
+      monitorIntervalMinutes: clampInt(
+        source.monitorIntervalMinutes,
+        2,
+        30,
+        DEFAULT_SETTINGS.monitorIntervalMinutes
+      ),
+      monitorSoundEnabled: typeof source.monitorSoundEnabled === "boolean" ? source.monitorSoundEnabled : DEFAULT_SETTINGS.monitorSoundEnabled,
+      monitorNotifyEnabled: typeof source.monitorNotifyEnabled === "boolean" ? source.monitorNotifyEnabled : DEFAULT_SETTINGS.monitorNotifyEnabled,
+      monitorMaxChecks: clampInt(source.monitorMaxChecks, 1, 120, DEFAULT_SETTINGS.monitorMaxChecks)
     };
   }
   function loadSettings() {
@@ -611,6 +626,15 @@
   ];
   var OTP_KEYWORDS = ["簡訊驗證", "驗證碼", "otp", "sms verification", "verification code"];
   var PAYMENT_KEYWORDS = ["信用卡", "卡號", "訂金", "預付", "刷卡", "tappay", "cvv", "credit card"];
+  var RATE_LIMIT_KEYWORDS = [
+    "too many requests",
+    "error 1015",
+    "checking your browser",
+    "verify you are human",
+    "驗證您是人類",
+    "存取受限",
+    "access denied"
+  ];
   function detectSafetyBlocker(doc = document) {
     for (const sel of CAPTCHA_SELECTORS) {
       const el = doc.querySelector(sel);
@@ -620,6 +644,16 @@
           category: "captcha",
           reason: "偵測到人機驗證（reCAPTCHA / Turnstile / hCaptcha），已停止並交由手動確認",
           element: el
+        };
+      }
+    }
+    const bodyTextSample = (doc.body?.textContent || "").slice(0, 3e3).toLowerCase();
+    for (const kw of RATE_LIMIT_KEYWORDS) {
+      if (bodyTextSample.includes(kw)) {
+        return {
+          blocked: true,
+          category: "rate_limit",
+          reason: `偵測到網站限流或安全驗證頁（${kw}），已立即停止並交由手動確認`
         };
       }
     }
@@ -1666,6 +1700,422 @@
     };
   }
 
+  // src/soundAlert.ts
+  var sharedAudioCtx = null;
+  var titleFlashTimer = null;
+  var originalDocTitle = null;
+  function getAudioContext() {
+    if (typeof window === "undefined") return null;
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return null;
+    if (!sharedAudioCtx || sharedAudioCtx.state === "closed") {
+      sharedAudioCtx = new AudioCtx();
+    }
+    return sharedAudioCtx;
+  }
+  async function unlockAudio() {
+    try {
+      const ctx = getAudioContext();
+      if (!ctx) return false;
+      if (ctx.state === "suspended") {
+        await ctx.resume();
+      }
+      return ctx.state === "running";
+    } catch {
+      return false;
+    }
+  }
+  async function playFoundAlertSound(repeats = 2) {
+    try {
+      const ctx = getAudioContext();
+      if (!ctx) return false;
+      if (ctx.state === "suspended") {
+        await ctx.resume().catch(() => {
+        });
+      }
+      if (ctx.state !== "running") {
+        return false;
+      }
+      const notes = [523.25, 659.25, 783.99, 1046.5];
+      const now = ctx.currentTime + 0.03;
+      for (let r = 0; r < repeats; r += 1) {
+        const roundOffset = r * 0.72;
+        notes.forEach((freq, idx) => {
+          const start = now + roundOffset + idx * 0.13;
+          const duration = idx === notes.length - 1 ? 0.34 : 0.15;
+          const osc = ctx.createOscillator();
+          const gain = ctx.createGain();
+          osc.type = "triangle";
+          osc.frequency.setValueAtTime(freq, start);
+          gain.gain.setValueAtTime(1e-3, start);
+          gain.gain.exponentialRampToValueAtTime(0.28, start + 0.02);
+          gain.gain.exponentialRampToValueAtTime(1e-3, start + duration);
+          osc.connect(gain);
+          gain.connect(ctx.destination);
+          osc.start(start);
+          osc.stop(start + duration + 0.02);
+        });
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  function sendFoundNotification(title, text) {
+    try {
+      if (typeof GM_notification === "function") {
+        GM_notification({
+          title,
+          text,
+          silent: false,
+          timeout: 15e3,
+          onclick: () => {
+            window.focus();
+          }
+        });
+        return true;
+      }
+    } catch {
+    }
+    try {
+      if (typeof Notification !== "undefined" && Notification.permission === "granted") {
+        const n = new Notification(title, { body: text });
+        n.onclick = () => {
+          window.focus();
+          n.close();
+        };
+        return true;
+      }
+    } catch {
+    }
+    return false;
+  }
+  function requestBrowserNotificationPermissionIfNeeded() {
+    if (typeof GM_notification === "function") return;
+    try {
+      if (typeof Notification !== "undefined" && Notification.permission === "default") {
+        void Notification.requestPermission();
+      }
+    } catch {
+    }
+  }
+  function startTitleAlert(alertTitle) {
+    stopTitleAlert();
+    originalDocTitle = document.title;
+    let toggle = false;
+    const tick = () => {
+      toggle = !toggle;
+      document.title = toggle ? alertTitle : originalDocTitle || alertTitle;
+      titleFlashTimer = window.setTimeout(tick, 900);
+    };
+    tick();
+    const stopOnReturn = () => {
+      stopTitleAlert();
+    };
+    window.addEventListener("focus", stopOnReturn, { once: true });
+    window.addEventListener("pointerdown", stopOnReturn, { once: true });
+  }
+  function stopTitleAlert() {
+    if (titleFlashTimer !== null) {
+      window.clearTimeout(titleFlashTimer);
+      titleFlashTimer = null;
+    }
+    if (originalDocTitle !== null) {
+      document.title = originalDocTitle;
+      originalDocTitle = null;
+    }
+  }
+
+  // src/monitor.ts
+  var MONITOR_SESSION_KEY = "ordertable_inline_quickselect_monitor_v1";
+  var MIN_MONITOR_INTERVAL_MS = 12e4;
+  function getCurrentUrlKey() {
+    try {
+      return `${window.location.origin}${window.location.pathname}`;
+    } catch {
+      return "default";
+    }
+  }
+  function computeNextGentleDelayMs(intervalMinutes, randomFn = Math.random) {
+    const safeMinutes = Math.max(2, Math.min(30, Math.round(intervalMinutes || 3)));
+    const baseMs = Math.max(MIN_MONITOR_INTERVAL_MS, safeMinutes * 6e4);
+    const jitterRatio = Math.max(0, Math.min(1, randomFn())) * 0.35;
+    return Math.round(baseMs * (1 + jitterRatio));
+  }
+  function isAvailabilityFound(summary) {
+    if (!summary || summary.blocked || !summary.ok) return false;
+    const dateStep = summary.steps.find((s) => s.step === "date");
+    if (!dateStep || dateStep.status !== "success" && dateStep.status !== "fallback") {
+      return false;
+    }
+    const timeStep = summary.steps.find((s) => s.step === "time");
+    if (timeStep && timeStep.status === "not_found") {
+      return false;
+    }
+    const seatingStep = summary.steps.find((s) => s.step === "seating");
+    if (seatingStep && seatingStep.status === "not_found") {
+      return false;
+    }
+    return true;
+  }
+  function readMonitorSession() {
+    try {
+      const raw = window.sessionStorage.getItem(MONITOR_SESSION_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      if (typeof parsed.urlKey !== "string") return null;
+      return {
+        active: Boolean(parsed.active),
+        urlKey: parsed.urlKey,
+        pendingCheckAfterReload: Boolean(parsed.pendingCheckAfterReload),
+        checksDone: Number(parsed.checksDone) || 0,
+        startedAt: Number(parsed.startedAt) || Date.now(),
+        nextCheckAt: typeof parsed.nextCheckAt === "number" ? parsed.nextCheckAt : null
+      };
+    } catch {
+      return null;
+    }
+  }
+  function writeMonitorSession(session) {
+    try {
+      if (!session) {
+        window.sessionStorage.removeItem(MONITOR_SESSION_KEY);
+      } else {
+        window.sessionStorage.setItem(MONITOR_SESSION_KEY, JSON.stringify(session));
+      }
+    } catch {
+    }
+  }
+  function formatCountdownMmSs(ms) {
+    const totalSec = Math.max(0, Math.ceil(ms / 1e3));
+    const mins = Math.floor(totalSec / 60);
+    const secs = totalSec % 60;
+    return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+  }
+  function createGentleMonitor(callbacks) {
+    let phase = "idle";
+    let active = false;
+    let checksDone = 0;
+    let nextCheckAt = null;
+    let waitTimer = null;
+    let countdownTimer = null;
+    let resumeTimer = null;
+    const reloadPage = callbacks.reloadPage ?? (() => window.location.reload());
+    function clearTimers() {
+      if (waitTimer !== null) {
+        window.clearTimeout(waitTimer);
+        waitTimer = null;
+      }
+      if (countdownTimer !== null) {
+        window.clearTimeout(countdownTimer);
+        countdownTimer = null;
+      }
+      if (resumeTimer !== null) {
+        window.clearTimeout(resumeTimer);
+        resumeTimer = null;
+      }
+    }
+    function getSnapshot(settings = loadSettings()) {
+      const remainingMs = nextCheckAt ? Math.max(0, nextCheckAt - Date.now()) : 0;
+      return {
+        active,
+        phase,
+        checksDone,
+        maxChecks: settings.monitorMaxChecks,
+        remainingMs
+      };
+    }
+    function emitState() {
+      callbacks.onStateChange(getSnapshot());
+    }
+    function stopInternal(newPhase, reason, tone = "info") {
+      clearTimers();
+      active = false;
+      phase = newPhase;
+      nextCheckAt = null;
+      writeMonitorSession(null);
+      emitState();
+      if (reason) {
+        callbacks.onStoppedWithReason(reason, tone);
+      }
+    }
+    function scheduleCountdownTick() {
+      if (!active || phase !== "waiting" || nextCheckAt === null) return;
+      emitState();
+      if (nextCheckAt - Date.now() > 0) {
+        countdownTimer = window.setTimeout(scheduleCountdownTick, 1e3);
+      }
+    }
+    function scheduleNextReloadCheck(settings) {
+      clearTimers();
+      const delayMs = computeNextGentleDelayMs(settings.monitorIntervalMinutes);
+      nextCheckAt = Date.now() + delayMs;
+      phase = "waiting";
+      active = true;
+      writeMonitorSession({
+        active: true,
+        urlKey: getCurrentUrlKey(),
+        pendingCheckAfterReload: false,
+        checksDone,
+        startedAt: Date.now(),
+        nextCheckAt
+      });
+      scheduleCountdownTick();
+      waitTimer = window.setTimeout(() => {
+        if (!active) return;
+        writeMonitorSession({
+          active: true,
+          urlKey: getCurrentUrlKey(),
+          pendingCheckAfterReload: true,
+          checksDone,
+          startedAt: Date.now(),
+          nextCheckAt: null
+        });
+        reloadPage();
+      }, delayMs);
+    }
+    async function runSingleMonitorCycle() {
+      if (!active) return;
+      const settings = loadSettings();
+      if (checksDone >= settings.monitorMaxChecks) {
+        stopInternal(
+          "stopped",
+          `已達單次長間隔監測上限（${settings.monitorMaxChecks} 次），已自動停止以保護帳號安全`,
+          "info"
+        );
+        return;
+      }
+      phase = "checking";
+      nextCheckAt = null;
+      emitState();
+      const summary = await callbacks.runCheck();
+      checksDone += 1;
+      if (!active) return;
+      if (!summary) {
+        scheduleNextReloadCheck(settings);
+        return;
+      }
+      if (summary.blocked) {
+        const reason = summary.blockerReason || "偵測到網站驗證或限流，已立即停止監測";
+        stopInternal("stopped", `🛑 ${reason}`, "error");
+        if (settings.monitorNotifyEnabled) {
+          sendFoundNotification("🛑 inline 監測已暫停（需手動確認）", reason);
+        }
+        return;
+      }
+      if (isAvailabilityFound(summary)) {
+        stopInternal("found");
+        let audioPlayed = false;
+        if (settings.monitorSoundEnabled) {
+          audioPlayed = await playFoundAlertSound(2);
+        }
+        if (settings.monitorNotifyEnabled) {
+          sendFoundNotification(
+            "🎉 inline 發現空位！",
+            `${summary.headline}
+請立即切回瀏覽器分頁確認並完成訂位。`
+          );
+        }
+        startTitleAlert(`🔔【有空位】${summary.headline}`);
+        callbacks.onAlertFound(summary, audioPlayed);
+        return;
+      }
+      if (checksDone >= settings.monitorMaxChecks) {
+        stopInternal(
+          "stopped",
+          `已完成 ${checksDone} 次長間隔檢查仍無空位，已自動停止監測`,
+          "info"
+        );
+        return;
+      }
+      scheduleNextReloadCheck(settings);
+    }
+    async function start() {
+      if (active) return;
+      stopTitleAlert();
+      await unlockAudio();
+      requestBrowserNotificationPermissionIfNeeded();
+      active = true;
+      checksDone = 0;
+      phase = "checking";
+      nextCheckAt = null;
+      writeMonitorSession({
+        active: true,
+        urlKey: getCurrentUrlKey(),
+        pendingCheckAfterReload: false,
+        checksDone: 0,
+        startedAt: Date.now(),
+        nextCheckAt: null
+      });
+      emitState();
+      await runSingleMonitorCycle();
+    }
+    function stop(reason = "已停止長間隔空位監測") {
+      stopTitleAlert();
+      stopInternal("idle", reason, "info");
+    }
+    async function toggle() {
+      if (active) {
+        stop();
+      } else {
+        await start();
+      }
+    }
+    function resumeIfPendingAfterReload() {
+      const saved = readMonitorSession();
+      const currentKey = getCurrentUrlKey();
+      if (!saved || !saved.active || saved.urlKey !== currentKey) {
+        return;
+      }
+      active = true;
+      checksDone = saved.checksDone;
+      if (saved.pendingCheckAfterReload) {
+        writeMonitorSession({
+          ...saved,
+          pendingCheckAfterReload: false
+        });
+        phase = "checking";
+        emitState();
+        resumeTimer = window.setTimeout(() => {
+          void runSingleMonitorCycle();
+        }, 1800);
+        return;
+      }
+      const settings = loadSettings();
+      const remaining = saved.nextCheckAt ? saved.nextCheckAt - Date.now() : 0;
+      if (remaining > 5e3) {
+        nextCheckAt = saved.nextCheckAt;
+        phase = "waiting";
+        scheduleCountdownTick();
+        waitTimer = window.setTimeout(() => {
+          if (!active) return;
+          writeMonitorSession({
+            active: true,
+            urlKey: currentKey,
+            pendingCheckAfterReload: true,
+            checksDone,
+            startedAt: saved.startedAt,
+            nextCheckAt: null
+          });
+          reloadPage();
+        }, remaining);
+      } else {
+        scheduleNextReloadCheck(settings);
+      }
+    }
+    return {
+      start,
+      stop,
+      toggle,
+      resumeIfPendingAfterReload,
+      getSnapshot,
+      dispose: () => {
+        clearTimers();
+        stopTitleAlert();
+      }
+    };
+  }
+
   // src/ui.ts
   var BAR_ID = "ot-quickselect-bar";
   var FLOAT_ROOT_ID = "ot-quickselect-float-root";
@@ -1716,7 +2166,7 @@
   }
   var DEFAULT_BTN_LABEL = "⚡ 快速選位 (Alt+S)";
   var DEFAULT_BTN_BG = "#0d9488";
-  function createQuickSelectUI(onExecute) {
+  function createQuickSelectUI(onExecute, onToggleMonitor) {
     let isRunning = false;
     let resetTimer = null;
     let toastTimer = null;
@@ -1731,6 +2181,25 @@
       alignItems: "center",
       justifyContent: "flex-end",
       fontFamily: "'Segoe UI', 'Microsoft JhengHei', sans-serif"
+    });
+    const monitorBtn = document.createElement("button");
+    monitorBtn.type = "button";
+    monitorBtn.id = "ot-quickselect-monitor-btn";
+    monitorBtn.textContent = "🔔 長間隔提醒";
+    monitorBtn.title = "溫和長間隔監測空位（最低 2 分鐘＋隨機延遲），找到後發聲音提醒並自動停止";
+    Object.assign(monitorBtn.style, {
+      padding: "10px 12px",
+      borderRadius: "999px",
+      border: "none",
+      background: "#475569",
+      color: "#ffffff",
+      fontSize: "12.5px",
+      fontWeight: "700",
+      lineHeight: "1.2",
+      boxShadow: "0 6px 16px rgba(15, 23, 42, 0.24)",
+      cursor: "pointer",
+      whiteSpace: "nowrap",
+      transition: "transform 0.12s ease, background 0.15s ease"
     });
     const actionBtn = document.createElement("button");
     actionBtn.type = "button";
@@ -1761,7 +2230,7 @@
     gearBtn.type = "button";
     gearBtn.id = "ot-quickselect-settings-btn";
     gearBtn.textContent = "⚙️";
-    gearBtn.title = "設定快速選位條件（人數／日期／桌型）";
+    gearBtn.title = "設定快速選位條件（人數／日期／桌型／長間隔提醒）";
     Object.assign(gearBtn.style, {
       width: "38px",
       height: "38px",
@@ -1777,6 +2246,7 @@
       alignItems: "center",
       justifyContent: "center"
     });
+    bar.appendChild(monitorBtn);
     bar.appendChild(actionBtn);
     bar.appendChild(gearBtn);
     const floatRoot = document.createElement("div");
@@ -1899,6 +2369,31 @@
       <input id="ot-qs-times" type="text" placeholder="留空時若勾選下方選項會自動挑第一個可訂時段" style="width:100%;box-sizing:border-box;height:34px;padding:0 10px;border:1px solid #cbd5e1;border-radius:8px;font-size:13px;" />
     </div>
 
+    <div style="margin-bottom:12px;padding:10px;border:1px solid #e2e8f0;border-radius:10px;background:#f8fafc;">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+        <span style="font-size:12px;font-weight:700;color:#0f172a;">🔔 長間隔空位提醒（防風控低頻模式）</span>
+        <button type="button" id="ot-qs-test-sound" style="height:26px;padding:0 8px;border:1px solid #cbd5e1;border-radius:6px;background:#ffffff;color:#0f172a;font-size:11.5px;font-weight:600;cursor:pointer;">🔊 試聽音效</button>
+      </div>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:6px;align-items:center;">
+        <label for="ot-qs-monitor-interval" style="font-size:12px;color:#334155;">檢查間隔（最低 2 分鐘）</label>
+        <select id="ot-qs-monitor-interval" style="height:30px;padding:0 8px;border:1px solid #cbd5e1;border-radius:6px;font-size:12px;background:#ffffff;">
+          <option value="2">每 2 分鐘 (+隨機延遲)</option>
+          <option value="3">每 3 分鐘 (建議)</option>
+          <option value="5">每 5 分鐘 (+隨機延遲)</option>
+          <option value="10">每 10 分鐘 (+隨機延遲)</option>
+          <option value="15">每 15 分鐘 (+隨機延遲)</option>
+        </select>
+      </div>
+      <div style="display:flex;flex-direction:column;gap:4px;font-size:12px;color:#334155;">
+        <label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
+          <input id="ot-qs-monitor-sound" type="checkbox" /> 找到空位時播放提醒音效並自動停止監測
+        </label>
+        <label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
+          <input id="ot-qs-monitor-notify" type="checkbox" /> 找到空位時發送桌面通知（背景分頁也能收到）
+        </label>
+      </div>
+    </div>
+
     <div style="display:flex;flex-direction:column;gap:6px;margin-bottom:14px;font-size:12px;color:#334155;">
       <label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
         <input id="ot-qs-auto-time" type="checkbox" /> 未指定時段或指定時段已滿時，自動選擇第一個可訂時段
@@ -1917,7 +2412,7 @@
     </div>
 
     <p style="margin:10px 0 0;font-size:11px;color:#64748b;line-height:1.45;">
-      合規提醒：僅單次手動點擊觸發，絕不自動輪詢搶位；遇 CAPTCHA、簡訊驗證碼或付訂金步驟會立即停止交由您操作。
+      合規提醒：長間隔監測強制 ≥ 2 分鐘並加上隨機延遲，找到空位或遇 CAPTCHA、簡訊驗證碼、限流、付款畫面會立即自動停止交由您操作。
     </p>
   `;
     modalBackdrop.appendChild(modalCard);
@@ -2097,6 +2592,9 @@
       const fallbackAnyInput = modalCard.querySelector("#ot-qs-fallback-any-date");
       const seatsInput = modalCard.querySelector("#ot-qs-seats");
       const timesInput = modalCard.querySelector("#ot-qs-times");
+      const monitorIntervalSel = modalCard.querySelector("#ot-qs-monitor-interval");
+      const monitorSoundInput = modalCard.querySelector("#ot-qs-monitor-sound");
+      const monitorNotifyInput = modalCard.querySelector("#ot-qs-monitor-notify");
       const autoTimeInput = modalCard.querySelector("#ot-qs-auto-time");
       const paceInput = modalCard.querySelector("#ot-qs-human-pace");
       const highlightInput = modalCard.querySelector("#ot-qs-highlight");
@@ -2112,6 +2610,12 @@
       if (fallbackAnyInput) fallbackAnyInput.checked = settings.fallbackToAnyAvailableDate;
       if (seatsInput) seatsInput.value = settings.seatingPreferences.join("\n");
       if (timesInput) timesInput.value = settings.preferredTimes.join(", ");
+      if (monitorIntervalSel) {
+        const valStr = String(settings.monitorIntervalMinutes);
+        monitorIntervalSel.value = Array.from(monitorIntervalSel.options).some((o) => o.value === valStr) ? valStr : "3";
+      }
+      if (monitorSoundInput) monitorSoundInput.checked = settings.monitorSoundEnabled;
+      if (monitorNotifyInput) monitorNotifyInput.checked = settings.monitorNotifyEnabled;
       if (autoTimeInput) autoTimeInput.checked = settings.autoSelectFirstAvailableTime;
       if (paceInput) paceInput.checked = settings.humanPace;
       if (highlightInput) highlightInput.checked = settings.highlightTarget;
@@ -2126,6 +2630,9 @@
       const fallbackAnyInput = modalCard.querySelector("#ot-qs-fallback-any-date");
       const seatsInput = modalCard.querySelector("#ot-qs-seats");
       const timesInput = modalCard.querySelector("#ot-qs-times");
+      const monitorIntervalSel = modalCard.querySelector("#ot-qs-monitor-interval");
+      const monitorSoundInput = modalCard.querySelector("#ot-qs-monitor-sound");
+      const monitorNotifyInput = modalCard.querySelector("#ot-qs-monitor-notify");
       const autoTimeInput = modalCard.querySelector("#ot-qs-auto-time");
       const paceInput = modalCard.querySelector("#ot-qs-human-pace");
       const highlightInput = modalCard.querySelector("#ot-qs-highlight");
@@ -2140,10 +2647,36 @@
         fallbackToAnyAvailableDate: Boolean(fallbackAnyInput?.checked ?? true),
         seatingPreferences: normalizeStringList(seatsInput?.value || ""),
         preferredTimes: normalizeStringList(timesInput?.value || "", []),
+        monitorIntervalMinutes: Number(monitorIntervalSel?.value ?? 3),
+        monitorSoundEnabled: Boolean(monitorSoundInput?.checked ?? true),
+        monitorNotifyEnabled: Boolean(monitorNotifyInput?.checked ?? true),
         autoSelectFirstAvailableTime: Boolean(autoTimeInput?.checked ?? true),
         humanPace: Boolean(paceInput?.checked ?? true),
         highlightTarget: Boolean(highlightInput?.checked ?? true)
       });
+    }
+    function updateMonitorState(snapshot) {
+      if (!snapshot.active) {
+        if (snapshot.phase === "found") {
+          monitorBtn.textContent = "🎉 已找到空位";
+          monitorBtn.style.background = "#15803d";
+          window.setTimeout(() => {
+            monitorBtn.textContent = "🔔 長間隔提醒";
+            monitorBtn.style.background = "#475569";
+          }, 6e3);
+        } else {
+          monitorBtn.textContent = "🔔 長間隔提醒";
+          monitorBtn.style.background = "#475569";
+        }
+        return;
+      }
+      if (snapshot.phase === "checking") {
+        monitorBtn.textContent = `⏳ 檢查中 (${snapshot.checksDone + 1}/${snapshot.maxChecks})`;
+        monitorBtn.style.background = "#0369a1";
+      } else if (snapshot.phase === "waiting") {
+        monitorBtn.textContent = `🔔 監測中 ${formatCountdownMmSs(snapshot.remainingMs)} (按停)`;
+        monitorBtn.style.background = "#b45309";
+      }
     }
     function openSettingsModal() {
       ensureOverlaysAttached();
@@ -2192,6 +2725,11 @@
         isRunning = false;
       }
     }
+    monitorBtn.addEventListener("click", () => {
+      if (onToggleMonitor) {
+        void onToggleMonitor();
+      }
+    });
     actionBtn.addEventListener("click", () => {
       void triggerQuickSelect();
     });
@@ -2202,6 +2740,16 @@
     });
     modalCard.querySelector("#ot-qs-mode-specific")?.addEventListener("change", syncDateModeVisibility);
     modalCard.querySelector("#ot-qs-mode-any")?.addEventListener("change", syncDateModeVisibility);
+    modalCard.querySelector("#ot-qs-test-sound")?.addEventListener("click", () => {
+      void (async () => {
+        await unlockAudio();
+        const ok = await playFoundAlertSound(1);
+        showToast(
+          ok ? "🔊 已播放提醒音效（找到空位時會播放兩輪並發送桌面通知）" : "⚠️ 瀏覽器目前封鎖音效，請確認分頁未靜音",
+          ok ? "info" : "warn"
+        );
+      })();
+    });
     modalCard.querySelector("#ot-qs-add-date")?.addEventListener("click", () => {
       const picker = modalCard.querySelector("#ot-qs-date-picker");
       const val = (picker?.value || "").trim();
@@ -2221,7 +2769,7 @@
       closeSettingsModal();
       const dateDesc = saved.dateMode === "any_available" ? "只要有位置都可以" : saved.targetDates.join(" → ") || "未指定日期";
       showToast(
-        `✓ 設定已儲存：${saved.adults}大${saved.kids}小・${dateDesc}・${saved.seatingPreferences.join(" → ")}`,
+        `✓ 設定已儲存：${saved.adults}大${saved.kids}小・${dateDesc}・每 ${saved.monitorIntervalMinutes} 分鐘提醒`,
         "success"
       );
     });
@@ -2253,6 +2801,7 @@
       closeSettingsModal,
       triggerQuickSelect,
       setButtonState,
+      updateMonitorState,
       showToast,
       destroy: () => {
         if (resetTimer !== null) window.clearTimeout(resetTimer);
@@ -2269,20 +2818,40 @@
   }
 
   // src/index.ts
-  var VERSION = true ? "1.2.0" : "1.2.0";
+  var VERSION = true ? "1.3.0" : "1.3.0";
   function bootstrapQuickSelect() {
     if (document.getElementById(BAR_ID)) {
       throw new Error("[OrderTable-QuickSelect] UI is already mounted.");
     }
+    let monitor;
     const ui = createQuickSelectUI(
-      (settings, onStatus) => executeQuickSelectOnce(settings, { onStatus }, INLINE_SELECTORS)
+      (settings, onStatus) => executeQuickSelectOnce(settings, { onStatus }, INLINE_SELECTORS),
+      async () => {
+        await monitor.toggle();
+      }
     );
+    monitor = createGentleMonitor({
+      runCheck: () => ui.triggerQuickSelect(),
+      onStateChange: (snapshot) => {
+        ui.updateMonitorState(snapshot);
+      },
+      onAlertFound: (summary, audioPlayed) => {
+        const soundHint = audioPlayed ? "🔊 已播放提醒音效" : "🔔 已發送桌面提醒（點此頁面可確認音效）";
+        ui.showToast(`🎉 發現空位！已自動停止監測
+${summary.headline}
+${soundHint}`, "success");
+      },
+      onStoppedWithReason: (reason, tone) => {
+        ui.showToast(reason, tone);
+      }
+    });
     let relocateQueued = false;
     const safeMount = () => {
       relocateQueued = false;
       ui.mountOrRelocate();
     };
     safeMount();
+    monitor.resumeIfPendingAfterReload();
     const observer = new MutationObserver(() => {
       if (relocateQueued) return;
       relocateQueued = true;
@@ -2300,7 +2869,10 @@
       GM_registerMenuCommand("⚡ 執行單次快速選位 (Alt+S)", () => {
         void ui.triggerQuickSelect();
       });
-      GM_registerMenuCommand("⚙️ 設定快速選位條件", () => {
+      GM_registerMenuCommand("🔔 開始／停止長間隔空位提醒", () => {
+        void monitor.toggle();
+      });
+      GM_registerMenuCommand("⚙️ 設定快速選位與提醒條件", () => {
         ui.openSettingsModal();
       });
     }
@@ -2342,7 +2914,9 @@
     window.__INLINE_QUICK_SELECT__ = debugApi;
     return {
       ui,
+      monitor,
       dispose: () => {
+        monitor.dispose();
         observer.disconnect();
         retryTimers.forEach((t) => window.clearTimeout(t));
         ui.destroy();

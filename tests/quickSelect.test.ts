@@ -10,6 +10,11 @@ import {
   executeQuickSelectOnce,
   parseCalendarMonthHeader,
 } from '../src/inlineSelectors';
+import {
+  MIN_MONITOR_INTERVAL_MS,
+  computeNextGentleDelayMs,
+  createGentleMonitor,
+} from '../src/monitor';
 import { bootstrapQuickSelect, type BootstrapHandle } from '../src/index';
 import { BAR_ID, findQuickFillAnchor } from '../src/ui';
 
@@ -555,5 +560,82 @@ describe('executeQuickSelectOnce on simulated inline booking page', () => {
     expect(pickedDate).toBe('2027-02-08');
     expect(pickedSlot).toBe('12:00');
     expect(summary.steps.find((s) => s.step === 'date')?.matchedText).toBe('2027-02-08');
+  });
+});
+
+describe('Gentle long-interval monitor & sound alert guardrails', () => {
+  beforeEach(() => {
+    document.body.innerHTML = '';
+    window.sessionStorage.clear();
+  });
+
+  it('strictly enforces >= 2 minutes base interval and applies 0-35% random jitter', () => {
+    expect(computeNextGentleDelayMs(0, () => 0)).toBeGreaterThanOrEqual(MIN_MONITOR_INTERVAL_MS);
+    expect(computeNextGentleDelayMs(1, () => 0)).toBe(120_000);
+    expect(computeNextGentleDelayMs(3, () => 0)).toBe(180_000);
+    expect(computeNextGentleDelayMs(3, () => 1)).toBe(Math.round(180_000 * 1.35));
+  });
+
+  it('stops immediately and triggers alert callback when availability is found', async () => {
+    const onAlertFound = vi.fn();
+    const onStoppedWithReason = vi.fn();
+    const reloadSpy = vi.fn();
+
+    const monitor = createGentleMonitor({
+      runCheck: async () => ({
+        ok: true,
+        blocked: false,
+        headline: '✓ 2大0小・2/6・12:00・板前(吧台)座位',
+        steps: [
+          { step: 'adults', status: 'success', detail: '2位大人' },
+          { step: 'date', status: 'success', detail: '2027-02-06', matchedText: '2027-02-06' },
+          { step: 'seating', status: 'success', detail: '板前(吧台)座位', matchedText: '板前(吧台)座位' },
+          { step: 'time', status: 'success', detail: '12:00', matchedText: '12:00' },
+        ],
+      }),
+      onStateChange: () => {},
+      onAlertFound,
+      onStoppedWithReason,
+      reloadPage: reloadSpy,
+    });
+
+    await monitor.start();
+
+    expect(onAlertFound).toHaveBeenCalledTimes(1);
+    expect(reloadSpy).not.toHaveBeenCalled();
+    expect(monitor.getSnapshot().active).toBe(false);
+    expect(monitor.getSnapshot().phase).toBe('found');
+    monitor.dispose();
+  });
+
+  it('stops immediately when rate-limit or CAPTCHA blocker is detected', async () => {
+    document.body.innerHTML = `<div>Error 1015 - Too Many Requests</div>`;
+    expect(detectSafetyBlocker().category).toBe('rate_limit');
+
+    const onAlertFound = vi.fn();
+    const onStoppedWithReason = vi.fn();
+    const reloadSpy = vi.fn();
+
+    const monitor = createGentleMonitor({
+      runCheck: async () => ({
+        ok: false,
+        blocked: true,
+        blockerReason: '偵測到網站限流或安全驗證頁',
+        headline: '🛑 偵測到驗證／付款，已交由手動',
+        steps: [{ step: 'safety', status: 'blocked', detail: 'rate_limit' }],
+      }),
+      onStateChange: () => {},
+      onAlertFound,
+      onStoppedWithReason,
+      reloadPage: reloadSpy,
+    });
+
+    await monitor.start();
+
+    expect(onAlertFound).not.toHaveBeenCalled();
+    expect(onStoppedWithReason).toHaveBeenCalledTimes(1);
+    expect(reloadSpy).not.toHaveBeenCalled();
+    expect(monitor.getSnapshot().active).toBe(false);
+    monitor.dispose();
   });
 });

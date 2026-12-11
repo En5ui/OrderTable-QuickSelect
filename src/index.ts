@@ -12,18 +12,20 @@ import {
   findDateTrigger,
   findPartyControl,
 } from './inlineSelectors';
+import { createGentleMonitor, type GentleMonitorController } from './monitor';
 import { BAR_ID, createQuickSelectUI, findQuickFillAnchor, type QuickSelectUIController } from './ui';
 import type { DebugApi } from './types';
 
-const VERSION = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '1.2.0';
+const VERSION = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '1.3.0';
 
 export interface BootstrapHandle {
   ui: QuickSelectUIController;
+  monitor: GentleMonitorController;
   dispose: () => void;
 }
 
 /**
- * 掛載腳本並啟動安全 DOM 觀察器（僅用於偵測 SPA 延遲出現的「一鍵填表 (Alt+Q)」錨點，絕不自動輪詢訂位）
+ * 掛載腳本並啟動安全 DOM 觀察器（偵測 SPA 延遲出現的「一鍵填表 (Alt+Q)」錨點）與溫和長間隔空位提醒控制器
  */
 export function bootstrapQuickSelect(): BootstrapHandle {
   // 防止重複初始化插入多顆按鈕
@@ -31,9 +33,30 @@ export function bootstrapQuickSelect(): BootstrapHandle {
     throw new Error('[OrderTable-QuickSelect] UI is already mounted.');
   }
 
-  const ui = createQuickSelectUI((settings, onStatus) =>
-    executeQuickSelectOnce(settings, { onStatus }, INLINE_SELECTORS)
+  let monitor!: GentleMonitorController;
+
+  const ui = createQuickSelectUI(
+    (settings, onStatus) => executeQuickSelectOnce(settings, { onStatus }, INLINE_SELECTORS),
+    async () => {
+      await monitor.toggle();
+    }
   );
+
+  monitor = createGentleMonitor({
+    runCheck: () => ui.triggerQuickSelect(),
+    onStateChange: (snapshot) => {
+      ui.updateMonitorState(snapshot);
+    },
+    onAlertFound: (summary, audioPlayed) => {
+      const soundHint = audioPlayed
+        ? '🔊 已播放提醒音效'
+        : '🔔 已發送桌面提醒（點此頁面可確認音效）';
+      ui.showToast(`🎉 發現空位！已自動停止監測\n${summary.headline}\n${soundHint}`, 'success');
+    },
+    onStoppedWithReason: (reason, tone) => {
+      ui.showToast(reason, tone);
+    },
+  });
 
   let relocateQueued = false;
   const safeMount = () => {
@@ -42,6 +65,7 @@ export function bootstrapQuickSelect(): BootstrapHandle {
   };
 
   safeMount();
+  monitor.resumeIfPendingAfterReload();
 
   // 使用 MutationObserver 安全監聽 SPA 動態渲染或「一鍵填表」按鈕延遲掛載
   const observer = new MutationObserver(() => {
@@ -66,7 +90,10 @@ export function bootstrapQuickSelect(): BootstrapHandle {
     GM_registerMenuCommand('⚡ 執行單次快速選位 (Alt+S)', () => {
       void ui.triggerQuickSelect();
     });
-    GM_registerMenuCommand('⚙️ 設定快速選位條件', () => {
+    GM_registerMenuCommand('🔔 開始／停止長間隔空位提醒', () => {
+      void monitor.toggle();
+    });
+    GM_registerMenuCommand('⚙️ 設定快速選位與提醒條件', () => {
       ui.openSettingsModal();
     });
   }
@@ -114,7 +141,9 @@ export function bootstrapQuickSelect(): BootstrapHandle {
 
   return {
     ui,
+    monitor,
     dispose: () => {
+      monitor.dispose();
       observer.disconnect();
       retryTimers.forEach((t) => window.clearTimeout(t));
       ui.destroy();

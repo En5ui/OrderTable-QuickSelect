@@ -17,6 +17,10 @@ export const DEFAULT_SETTINGS: QuickSelectSettings = {
   humanPace: true,
   highlightTarget: true,
   maxMonthSteps: 12,
+  monitorIntervalMinutes: 3,
+  monitorSoundEnabled: true,
+  monitorNotifyEnabled: true,
+  monitorMaxChecks: 40,
 };
 
 /**
@@ -239,6 +243,22 @@ export function normalizeSettings(raw: Partial<QuickSelectSettings> | null | und
         ? source.highlightTarget
         : DEFAULT_SETTINGS.highlightTarget,
     maxMonthSteps: clampInt(source.maxMonthSteps, 1, 24, DEFAULT_SETTINGS.maxMonthSteps),
+    // 嚴格強制長間隔：最低 2 分鐘（120 秒），最高 30 分鐘
+    monitorIntervalMinutes: clampInt(
+      source.monitorIntervalMinutes,
+      2,
+      30,
+      DEFAULT_SETTINGS.monitorIntervalMinutes
+    ),
+    monitorSoundEnabled:
+      typeof source.monitorSoundEnabled === 'boolean'
+        ? source.monitorSoundEnabled
+        : DEFAULT_SETTINGS.monitorSoundEnabled,
+    monitorNotifyEnabled:
+      typeof source.monitorNotifyEnabled === 'boolean'
+        ? source.monitorNotifyEnabled
+        : DEFAULT_SETTINGS.monitorNotifyEnabled,
+    monitorMaxChecks: clampInt(source.monitorMaxChecks, 1, 120, DEFAULT_SETTINGS.monitorMaxChecks),
   };
 }
 

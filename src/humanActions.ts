@@ -410,9 +410,19 @@ const CAPTCHA_SELECTORS = [
 const OTP_KEYWORDS = ['簡訊驗證', '驗證碼', 'otp', 'sms verification', 'verification code'];
 const PAYMENT_KEYWORDS = ['信用卡', '卡號', '訂金', '預付', '刷卡', 'tappay', 'cvv', 'credit card'];
 
+const RATE_LIMIT_KEYWORDS = [
+  'too many requests',
+  'error 1015',
+  'checking your browser',
+  'verify you are human',
+  '驗證您是人類',
+  '存取受限',
+  'access denied',
+];
+
 /**
  * 合規安全守衛：絕不繞過驗證或自動付款。
- * 若偵測到可見的 CAPTCHA、簡訊 OTP 欄位或付款／訂金表單，立即回傳阻斷訊號交由使用者手動接手。
+ * 若偵測到可見的 CAPTCHA、簡訊 OTP 欄位、付款／訂金表單或限流／Cloudflare 挑戰頁，立即回傳阻斷訊號交由使用者手動接手。
  */
 export function detectSafetyBlocker(doc: Document = document): SafetyBlockerResult {
   for (const sel of CAPTCHA_SELECTORS) {
@@ -423,6 +433,17 @@ export function detectSafetyBlocker(doc: Document = document): SafetyBlockerResu
         category: 'captcha',
         reason: '偵測到人機驗證（reCAPTCHA / Turnstile / hCaptcha），已停止並交由手動確認',
         element: el,
+      };
+    }
+  }
+
+  const bodyTextSample = (doc.body?.textContent || '').slice(0, 3000).toLowerCase();
+  for (const kw of RATE_LIMIT_KEYWORDS) {
+    if (bodyTextSample.includes(kw)) {
+      return {
+        blocked: true,
+        category: 'rate_limit',
+        reason: `偵測到網站限流或安全驗證頁（${kw}），已立即停止並交由手動確認`,
       };
     }
   }

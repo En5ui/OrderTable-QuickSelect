@@ -11,13 +11,14 @@ const USERSCRIPT_BANNER = `// ==UserScript==
 // @name         OrderTable inline 快速選位助手 (QuickSelect)
 // @namespace    https://github.com/En5ui/OrderTable-QuickSelect
 // @version      ${pkg.version}
-// @description  在 inline 線上訂位頁面的「一鍵填表 (Alt+Q)」正上方新增單次手動觸發「⚡ 快速選位」按鈕，以貼近人類操作節奏依序選取大人／小孩人數、目標日期（支援跨月切換）與優先／備援桌型。絕不自動輪詢刷單或繞過任何驗證。
+// @description  在 inline 線上訂位頁面的「一鍵填表 (Alt+Q)」正上方新增「⚡ 快速選位」與溫和長間隔空位提醒按鈕，以貼近人類操作節奏選取人數、複選／不限日期、桌型備援與用餐時段，找到空位立即播放提醒音效與桌面通知。絕不繞過驗證或高頻刷單。
 // @author       En5ui
 // @match        https://inline.app/booking/*
 // @match        https://*.inline.app/booking/*
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @grant        GM_registerMenuCommand
+// @grant        GM_notification
 // @updateURL    https://raw.githubusercontent.com/En5ui/OrderTable-QuickSelect/main/src/userscript.user.js
 // @downloadURL  https://raw.githubusercontent.com/En5ui/OrderTable-QuickSelect/main/src/userscript.user.js
 // @run-at       document-idle
