@@ -1,6 +1,6 @@
 {
   "name": "ordertable-quickselect",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "inline 線上訂位系統 Tampermonkey 快速選位輔助工具（單次手動觸發、貼近人類操作、人數／日期／桌型備援選取）",
   "type": "module",
   "scripts": {

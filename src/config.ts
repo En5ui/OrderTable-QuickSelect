@@ -6,7 +6,11 @@ export const UI_ROOT_ATTR = 'data-ot-quickselect-ui';
 export const DEFAULT_SETTINGS: QuickSelectSettings = {
   adults: 2,
   kids: 0,
+  dateMode: 'specific',
+  targetDates: ['2027-02-06'],
   targetDate: '2027-02-06',
+  fallbackToAnyAvailableDate: true,
+  maxDateProbes: 6,
   seatingPreferences: ['板前(吧台)座位', '一般座位'],
   preferredTimes: [],
   autoSelectFirstAvailableTime: true,
@@ -188,15 +192,38 @@ export function normalizeStringList(raw: unknown, fallback: string[] = []): stri
   return [...fallback];
 }
 
+function dedupeList(items: string[]): string[] {
+  return Array.from(new Set(items.map((item) => item.trim()).filter(Boolean)));
+}
+
 export function normalizeSettings(raw: Partial<QuickSelectSettings> | null | undefined): QuickSelectSettings {
   const source = raw ?? {};
+  const dateMode = source.dateMode === 'any_available' ? 'any_available' : 'specific';
+
+  let targetDates: string[];
+  if (Array.isArray(source.targetDates)) {
+    targetDates = dedupeList(source.targetDates.map(String));
+  } else if (typeof source.targetDate === 'string' && source.targetDate.trim()) {
+    targetDates = dedupeList(normalizeStringList(source.targetDate, []));
+  } else {
+    targetDates = [...DEFAULT_SETTINGS.targetDates];
+  }
+
+  if (dateMode === 'specific' && targetDates.length === 0 && !source.fallbackToAnyAvailableDate) {
+    targetDates = [...DEFAULT_SETTINGS.targetDates];
+  }
+
   return {
     adults: clampInt(source.adults, 1, 20, DEFAULT_SETTINGS.adults),
     kids: clampInt(source.kids, 0, 20, DEFAULT_SETTINGS.kids),
-    targetDate:
-      typeof source.targetDate === 'string' && source.targetDate.trim()
-        ? source.targetDate.trim()
-        : DEFAULT_SETTINGS.targetDate,
+    dateMode,
+    targetDates,
+    targetDate: targetDates[0] || '',
+    fallbackToAnyAvailableDate:
+      typeof source.fallbackToAnyAvailableDate === 'boolean'
+        ? source.fallbackToAnyAvailableDate
+        : DEFAULT_SETTINGS.fallbackToAnyAvailableDate,
+    maxDateProbes: clampInt(source.maxDateProbes, 1, 20, DEFAULT_SETTINGS.maxDateProbes),
     seatingPreferences: normalizeStringList(
       source.seatingPreferences,
       DEFAULT_SETTINGS.seatingPreferences

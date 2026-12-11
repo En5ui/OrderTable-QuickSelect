@@ -406,4 +406,154 @@ describe('executeQuickSelectOnce on simulated inline booking page', () => {
     expect(clickedSlot).toBe('slot-1200');
     expect(summary.headline).toContain('12:00');
   });
+
+  it('tries multiple targetDates in priority order and skips disabled first date to pick second date', async () => {
+    mountSimulatedInlinePage({ counterFull: false });
+    const nextBtn = document.querySelector<HTMLElement>('[data-cy="bt-cal-next"]')!;
+    const daysGrid = document.getElementById('days-grid')!;
+    const monthHeader = document.querySelector<HTMLElement>('[data-cy="bt-cal-month"]')!;
+
+    // 覆寫翻月行為：2/5 已滿停用、2/6 可訂
+    nextBtn.addEventListener('click', () => {
+      monthHeader.textContent = '2027年2月';
+      daysGrid.innerHTML = `
+        <button data-cy="bt-cal-day" data-date="2027-02-05" type="button" disabled>5</button>
+        <button data-cy="bt-cal-day" data-date="2027-02-06" type="button">6</button>
+      `;
+    });
+
+    let clickedDate = '';
+    document.body.addEventListener('click', (e) => {
+      const target = e.target as HTMLElement;
+      if (target.dataset.date) clickedDate = target.dataset.date;
+    });
+
+    const summary = await executeQuickSelectOnce({
+      ...DEFAULT_SETTINGS,
+      dateMode: 'specific',
+      targetDates: ['2027-02-05', '2027-02-06'],
+      targetDate: '2027-02-05',
+      fallbackToAnyAvailableDate: false,
+      humanPace: false,
+      highlightTarget: false,
+    });
+
+    expect(summary.ok).toBe(true);
+    expect(clickedDate).toBe('2027-02-06');
+    const dateStep = summary.steps.find((s) => s.step === 'date');
+    expect(dateStep?.status).toBe('fallback');
+    expect(dateStep?.matchedText).toBe('2027-02-06');
+  });
+
+  it('probes next candidate date when first date is clickable but all its time slots are full', async () => {
+    mountSimulatedInlinePage({ counterFull: false });
+
+    const slotsBox = document.createElement('div');
+    slotsBox.id = 'dynamic-slots';
+    document.body.appendChild(slotsBox);
+
+    let selectedSlotId = '';
+    document.body.addEventListener('click', (e) => {
+      const target = e.target as HTMLElement;
+      const dateAttr = target.getAttribute('data-date');
+      if (dateAttr === '2027-02-05') {
+        // 2/5 點了之後全部時段都客滿
+        slotsBox.innerHTML = `
+          <button type="button" id="s-full-1" class="time-slot" disabled>11:30</button>
+          <button type="button" id="s-full-2" class="time-slot" style="text-decoration: line-through;">12:00</button>
+        `;
+      } else if (dateAttr === '2027-02-06') {
+        // 2/6 有 12:00 空位
+        slotsBox.innerHTML = `
+          <button type="button" id="s-0206-1130" class="time-slot" disabled>11:30</button>
+          <button type="button" id="s-0206-1200" class="time-slot">12:00</button>
+        `;
+      } else if (target.classList.contains('time-slot')) {
+        selectedSlotId = target.id;
+      }
+    });
+
+    const summary = await executeQuickSelectOnce({
+      ...DEFAULT_SETTINGS,
+      dateMode: 'specific',
+      targetDates: ['2027-02-05', '2027-02-06'],
+      targetDate: '2027-02-05',
+      autoSelectFirstAvailableTime: true,
+      humanPace: false,
+      highlightTarget: false,
+    });
+
+    expect(summary.ok).toBe(true);
+    expect(selectedSlotId).toBe('s-0206-1200');
+    expect(summary.steps.find((s) => s.step === 'date')?.matchedText).toBe('2027-02-06');
+    expect(summary.steps.find((s) => s.step === 'time')?.matchedText).toBe('12:00');
+  });
+
+  it('automatically scans across months in any_available mode to find the first open date and time slot', async () => {
+    document.body.innerHTML = `
+      <main>
+        <select id="adult-picker">
+          <option value="2">2位大人</option>
+        </select>
+        <button id="date-picker" type="button">選擇日期</button>
+        <div data-cy="bt-calendar" style="display:none;">
+          <div data-cy="bt-cal-month">2027年1月</div>
+          <button data-cy="bt-cal-next" type="button">下一月</button>
+          <div id="days-grid">
+            <button data-cy="bt-cal-day" data-date="2027-01-20" type="button" disabled>20</button>
+            <button data-cy="bt-cal-day" data-date="2027-01-21" type="button" class="full">21</button>
+          </div>
+        </div>
+        <div data-cy="seat-selector">
+          <button type="button" id="seat-normal">一般座位</button>
+        </div>
+        <div id="slots-box"></div>
+      </main>
+    `;
+
+    const cal = document.querySelector<HTMLElement>('[data-cy="bt-calendar"]')!;
+    const monthHeader = document.querySelector<HTMLElement>('[data-cy="bt-cal-month"]')!;
+    const daysGrid = document.getElementById('days-grid')!;
+    const slotsBox = document.getElementById('slots-box')!;
+
+    document.getElementById('date-picker')!.addEventListener('click', () => {
+      cal.style.display = 'block';
+    });
+
+    document.querySelector('[data-cy="bt-cal-next"]')!.addEventListener('click', () => {
+      monthHeader.textContent = '2027年2月';
+      daysGrid.innerHTML = `
+        <button data-cy="bt-cal-day" data-date="2027-02-01" type="button" disabled>1</button>
+        <button data-cy="bt-cal-day" data-date="2027-02-08" type="button">8</button>
+      `;
+    });
+
+    let pickedDate = '';
+    let pickedSlot = '';
+    document.body.addEventListener('click', (e) => {
+      const el = e.target as HTMLElement;
+      if (el.dataset.date === '2027-02-08') {
+        pickedDate = el.dataset.date;
+        slotsBox.innerHTML = `<button type="button" class="time-slot">12:00</button>`;
+      } else if (el.classList.contains('time-slot')) {
+        pickedSlot = (el.textContent || '').trim();
+      }
+    });
+
+    const summary = await executeQuickSelectOnce({
+      ...DEFAULT_SETTINGS,
+      dateMode: 'any_available',
+      targetDates: [],
+      targetDate: '',
+      seatingPreferences: ['一般座位'],
+      autoSelectFirstAvailableTime: true,
+      humanPace: false,
+      highlightTarget: false,
+    });
+
+    expect(summary.ok).toBe(true);
+    expect(pickedDate).toBe('2027-02-08');
+    expect(pickedSlot).toBe('12:00');
+    expect(summary.steps.find((s) => s.step === 'date')?.matchedText).toBe('2027-02-08');
+  });
 });

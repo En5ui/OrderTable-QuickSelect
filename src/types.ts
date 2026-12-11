@@ -1,10 +1,20 @@
+export type DateSelectionMode = 'specific' | 'any_available';
+
 export interface QuickSelectSettings {
   /** 用餐大人數（例：2） */
   adults: number;
   /** 用餐小孩數（例：0） */
   kids: number;
-  /** 目標日期，建議 ISO 格式 YYYY-MM-DD（例：2027-02-06），亦相容 "2月6日" */
+  /** 日期選擇模式：specific（依複選日期優先順序）或 any_available（只要有位置的日期都可以） */
+  dateMode: DateSelectionMode;
+  /** 複選目標日期清單（依優先順序，例：["2027-02-06", "2027-02-07"]；亦支援 "2月6日"） */
+  targetDates: string[];
+  /** 向下相容欄位：等同於 targetDates[0] */
   targetDate: string;
+  /** 在 specific 模式下，若所有指定日期皆無空位，是否自動備援改選第一個有空位的日期 */
+  fallbackToAnyAvailableDate: boolean;
+  /** 單次點擊最多試探幾個候選日期（避免連續翻點過多天） */
+  maxDateProbes: number;
   /** 桌型偏好順序，由高到低；若前項不可選則自動備援下一項 */
   seatingPreferences: string[];
   /** 可選：偏好時段或餐期清單（例：["中午", "12:00", "18:00"]）；未命中時可自動選第一個可訂時段 */

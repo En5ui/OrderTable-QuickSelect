@@ -224,7 +224,9 @@ export function createQuickSelectUI(
   const modalCard = document.createElement('div');
   Object.assign(modalCard.style, {
     width: '100%',
-    maxWidth: '370px',
+    maxWidth: '400px',
+    maxHeight: '90vh',
+    overflowY: 'auto',
     background: '#ffffff',
     borderRadius: '14px',
     border: '1px solid #cbd5e1',
@@ -251,9 +253,35 @@ export function createQuickSelectUI(
       </div>
     </div>
 
-    <div style="margin-bottom:10px;">
-      <label for="ot-qs-date" style="display:block;font-size:12px;font-weight:600;margin-bottom:4px;color:#334155;">目標用餐日期（YYYY-MM-DD 或 2月6日）</label>
-      <input id="ot-qs-date" type="text" placeholder="2027-02-06" style="width:100%;box-sizing:border-box;height:34px;padding:0 10px;border:1px solid #cbd5e1;border-radius:8px;font-size:13px;" />
+    <div style="margin-bottom:10px;padding:10px;border:1px solid #e2e8f0;border-radius:10px;background:#f8fafc;">
+      <div style="font-size:12px;font-weight:700;margin-bottom:6px;color:#0f172a;">用餐日期模式</div>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-bottom:8px;">
+        <label style="display:flex;align-items:center;gap:5px;padding:6px 8px;border:1px solid #cbd5e1;border-radius:8px;background:#ffffff;cursor:pointer;font-size:12px;">
+          <input id="ot-qs-mode-specific" type="radio" name="ot-qs-date-mode" value="specific" /> 複選指定日期
+        </label>
+        <label style="display:flex;align-items:center;gap:5px;padding:6px 8px;border:1px solid #cbd5e1;border-radius:8px;background:#ffffff;cursor:pointer;font-size:12px;">
+          <input id="ot-qs-mode-any" type="radio" name="ot-qs-date-mode" value="any_available" /> 只要有位置都可以
+        </label>
+      </div>
+
+      <div id="ot-qs-specific-box">
+        <div style="display:grid;grid-template-columns:1fr auto;gap:6px;margin-bottom:6px;">
+          <input id="ot-qs-date-picker" type="date" style="width:100%;box-sizing:border-box;height:32px;padding:0 8px;border:1px solid #cbd5e1;border-radius:8px;font-size:12.5px;background:#ffffff;" />
+          <button type="button" id="ot-qs-add-date" style="height:32px;padding:0 10px;border:none;border-radius:8px;background:#0d9488;color:#ffffff;font-weight:700;cursor:pointer;font-size:12px;white-space:nowrap;">＋ 加入日期</button>
+        </div>
+
+        <div id="ot-qs-date-chips" style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:6px;min-height:24px;"></div>
+
+        <input id="ot-qs-dates-text" type="text" placeholder="或直接輸入多個日期，逗號分隔（例：2027-02-06, 2027-02-07）" style="width:100%;box-sizing:border-box;height:30px;padding:0 8px;border:1px solid #cbd5e1;border-radius:6px;font-size:12px;background:#ffffff;margin-bottom:6px;" />
+
+        <label style="display:flex;align-items:center;gap:6px;font-size:12px;color:#334155;cursor:pointer;">
+          <input id="ot-qs-fallback-any-date" type="checkbox" /> 以上指定日期皆無空位時，自動改選第一個有空位的日期
+        </label>
+      </div>
+
+      <div id="ot-qs-any-box" style="display:none;font-size:12px;color:#0f766e;background:#f0fdfa;border:1px solid #99f6e4;border-radius:8px;padding:8px 10px;line-height:1.45;">
+        ✨ 不限特定日期：點擊後會從目前日曆月份起，自動尋找第一個可預訂且有空位時段的日期（支援自動跨月）。
+      </div>
     </div>
 
     <div style="margin-bottom:10px;">
@@ -413,10 +441,83 @@ export function createQuickSelectUI(
     }, 5200);
   }
 
+  let draftDates: string[] = [];
+
+  function syncDateModeVisibility(): void {
+    const anyRadio = modalCard.querySelector<HTMLInputElement>('#ot-qs-mode-any');
+    const specificBox = modalCard.querySelector<HTMLElement>('#ot-qs-specific-box');
+    const anyBox = modalCard.querySelector<HTMLElement>('#ot-qs-any-box');
+    const isAny = Boolean(anyRadio?.checked);
+    if (specificBox) specificBox.style.display = isAny ? 'none' : 'block';
+    if (anyBox) anyBox.style.display = isAny ? 'block' : 'none';
+  }
+
+  function renderDateChips(): void {
+    const chipsContainer = modalCard.querySelector<HTMLElement>('#ot-qs-date-chips');
+    const textInput = modalCard.querySelector<HTMLInputElement>('#ot-qs-dates-text');
+    if (textInput) {
+      textInput.value = draftDates.join(', ');
+    }
+    if (!chipsContainer) return;
+
+    chipsContainer.innerHTML = '';
+    if (draftDates.length === 0) {
+      const emptyHint = document.createElement('span');
+      emptyHint.textContent = '尚未加入指定日期（可使用上方日期選擇器或下方輸入）';
+      Object.assign(emptyHint.style, { fontSize: '11.5px', color: '#64748b' });
+      chipsContainer.appendChild(emptyHint);
+      return;
+    }
+
+    draftDates.forEach((d, idx) => {
+      const chip = document.createElement('span');
+      Object.assign(chip.style, {
+        display: 'inline-flex',
+        alignItems: 'center',
+        gap: '4px',
+        padding: '3px 8px',
+        borderRadius: '999px',
+        background: '#ccfbf1',
+        color: '#115e59',
+        fontSize: '12px',
+        fontWeight: '600',
+      });
+
+      const labelSpan = document.createElement('span');
+      labelSpan.textContent = `${idx + 1}. ${d}`;
+
+      const removeBtn = document.createElement('button');
+      removeBtn.type = 'button';
+      removeBtn.textContent = '×';
+      removeBtn.title = `移除 ${d}`;
+      Object.assign(removeBtn.style, {
+        border: 'none',
+        background: 'transparent',
+        color: '#0f766e',
+        cursor: 'pointer',
+        fontWeight: '700',
+        fontSize: '13px',
+        padding: '0 2px',
+        lineHeight: '1',
+      });
+      removeBtn.addEventListener('click', () => {
+        draftDates = draftDates.filter((_, i) => i !== idx);
+        renderDateChips();
+      });
+
+      chip.appendChild(labelSpan);
+      chip.appendChild(removeBtn);
+      chipsContainer.appendChild(chip);
+    });
+  }
+
   function populateModalFields(settings: QuickSelectSettings): void {
     const adultsInput = modalCard.querySelector<HTMLInputElement>('#ot-qs-adults');
     const kidsInput = modalCard.querySelector<HTMLInputElement>('#ot-qs-kids');
-    const dateInput = modalCard.querySelector<HTMLInputElement>('#ot-qs-date');
+    const specificRadio = modalCard.querySelector<HTMLInputElement>('#ot-qs-mode-specific');
+    const anyRadio = modalCard.querySelector<HTMLInputElement>('#ot-qs-mode-any');
+    const datePicker = modalCard.querySelector<HTMLInputElement>('#ot-qs-date-picker');
+    const fallbackAnyInput = modalCard.querySelector<HTMLInputElement>('#ot-qs-fallback-any-date');
     const seatsInput = modalCard.querySelector<HTMLTextAreaElement>('#ot-qs-seats');
     const timesInput = modalCard.querySelector<HTMLInputElement>('#ot-qs-times');
     const autoTimeInput = modalCard.querySelector<HTMLInputElement>('#ot-qs-auto-time');
@@ -425,28 +526,46 @@ export function createQuickSelectUI(
 
     if (adultsInput) adultsInput.value = String(settings.adults);
     if (kidsInput) kidsInput.value = String(settings.kids);
-    if (dateInput) dateInput.value = settings.targetDate;
+    if (specificRadio) specificRadio.checked = settings.dateMode === 'specific';
+    if (anyRadio) anyRadio.checked = settings.dateMode === 'any_available';
+    draftDates = [...settings.targetDates];
+    if (datePicker) {
+      const firstIso = settings.targetDates.find((d) => /^\d{4}-\d{2}-\d{2}$/.test(d));
+      datePicker.value = firstIso || '';
+    }
+    if (fallbackAnyInput) fallbackAnyInput.checked = settings.fallbackToAnyAvailableDate;
     if (seatsInput) seatsInput.value = settings.seatingPreferences.join('\n');
     if (timesInput) timesInput.value = settings.preferredTimes.join(', ');
     if (autoTimeInput) autoTimeInput.checked = settings.autoSelectFirstAvailableTime;
     if (paceInput) paceInput.checked = settings.humanPace;
     if (highlightInput) highlightInput.checked = settings.highlightTarget;
+
+    renderDateChips();
+    syncDateModeVisibility();
   }
 
   function readModalSettings(): QuickSelectSettings {
     const adultsInput = modalCard.querySelector<HTMLInputElement>('#ot-qs-adults');
     const kidsInput = modalCard.querySelector<HTMLInputElement>('#ot-qs-kids');
-    const dateInput = modalCard.querySelector<HTMLInputElement>('#ot-qs-date');
+    const anyRadio = modalCard.querySelector<HTMLInputElement>('#ot-qs-mode-any');
+    const datesTextInput = modalCard.querySelector<HTMLInputElement>('#ot-qs-dates-text');
+    const fallbackAnyInput = modalCard.querySelector<HTMLInputElement>('#ot-qs-fallback-any-date');
     const seatsInput = modalCard.querySelector<HTMLTextAreaElement>('#ot-qs-seats');
     const timesInput = modalCard.querySelector<HTMLInputElement>('#ot-qs-times');
     const autoTimeInput = modalCard.querySelector<HTMLInputElement>('#ot-qs-auto-time');
     const paceInput = modalCard.querySelector<HTMLInputElement>('#ot-qs-human-pace');
     const highlightInput = modalCard.querySelector<HTMLInputElement>('#ot-qs-highlight');
 
+    const parsedDates = normalizeStringList(datesTextInput?.value ?? draftDates, []);
+    const dateMode = anyRadio?.checked ? 'any_available' : 'specific';
+
     return saveSettings({
       adults: Number(adultsInput?.value ?? 2),
       kids: Number(kidsInput?.value ?? 0),
-      targetDate: (dateInput?.value || '').trim(),
+      dateMode,
+      targetDates: parsedDates,
+      targetDate: parsedDates[0] || '',
+      fallbackToAnyAvailableDate: Boolean(fallbackAnyInput?.checked ?? true),
       seatingPreferences: normalizeStringList(seatsInput?.value || ''),
       preferredTimes: normalizeStringList(timesInput?.value || '', []),
       autoSelectFirstAvailableTime: Boolean(autoTimeInput?.checked ?? true),
@@ -531,11 +650,34 @@ export function createQuickSelectUI(
     if (e.target === modalBackdrop) closeSettingsModal();
   });
 
+  modalCard.querySelector('#ot-qs-mode-specific')?.addEventListener('change', syncDateModeVisibility);
+  modalCard.querySelector('#ot-qs-mode-any')?.addEventListener('change', syncDateModeVisibility);
+
+  modalCard.querySelector('#ot-qs-add-date')?.addEventListener('click', () => {
+    const picker = modalCard.querySelector<HTMLInputElement>('#ot-qs-date-picker');
+    const val = (picker?.value || '').trim();
+    if (!val) return;
+    if (!draftDates.includes(val)) {
+      draftDates = [...draftDates, val];
+      renderDateChips();
+    }
+  });
+
+  modalCard.querySelector('#ot-qs-dates-text')?.addEventListener('change', (e) => {
+    const input = e.target as HTMLInputElement;
+    draftDates = Array.from(new Set(normalizeStringList(input.value, [])));
+    renderDateChips();
+  });
+
   modalCard.querySelector('#ot-qs-save-only')?.addEventListener('click', () => {
     const saved = readModalSettings();
     closeSettingsModal();
+    const dateDesc =
+      saved.dateMode === 'any_available'
+        ? '只要有位置都可以'
+        : saved.targetDates.join(' → ') || '未指定日期';
     showToast(
-      `✓ 設定已儲存：${saved.adults}大${saved.kids}小・${saved.targetDate}・${saved.seatingPreferences.join(' → ')}`,
+      `✓ 設定已儲存：${saved.adults}大${saved.kids}小・${dateDesc}・${saved.seatingPreferences.join(' → ')}`,
       'success'
     );
   });

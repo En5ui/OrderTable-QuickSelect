@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         OrderTable inline 快速選位助手 (QuickSelect)
 // @namespace    https://github.com/En5ui/OrderTable-QuickSelect
-// @version      1.1.0
+// @version      1.2.0
 // @description  在 inline 線上訂位頁面的「一鍵填表 (Alt+Q)」正上方新增單次手動觸發「⚡ 快速選位」按鈕，以貼近人類操作節奏依序選取大人／小孩人數、目標日期（支援跨月切換）與優先／備援桌型。絕不自動輪詢刷單或繞過任何驗證。
 // @author       En5ui
 // @match        https://inline.app/booking/*
@@ -22,7 +22,11 @@
   var DEFAULT_SETTINGS = {
     adults: 2,
     kids: 0,
+    dateMode: "specific",
+    targetDates: ["2027-02-06"],
     targetDate: "2027-02-06",
+    fallbackToAnyAvailableDate: true,
+    maxDateProbes: 6,
     seatingPreferences: ["板前(吧台)座位", "一般座位"],
     preferredTimes: [],
     autoSelectFirstAvailableTime: true,
@@ -193,12 +197,31 @@
     }
     return [...fallback];
   }
+  function dedupeList(items) {
+    return Array.from(new Set(items.map((item) => item.trim()).filter(Boolean)));
+  }
   function normalizeSettings(raw) {
     const source = raw ?? {};
+    const dateMode = source.dateMode === "any_available" ? "any_available" : "specific";
+    let targetDates;
+    if (Array.isArray(source.targetDates)) {
+      targetDates = dedupeList(source.targetDates.map(String));
+    } else if (typeof source.targetDate === "string" && source.targetDate.trim()) {
+      targetDates = dedupeList(normalizeStringList(source.targetDate, []));
+    } else {
+      targetDates = [...DEFAULT_SETTINGS.targetDates];
+    }
+    if (dateMode === "specific" && targetDates.length === 0 && !source.fallbackToAnyAvailableDate) {
+      targetDates = [...DEFAULT_SETTINGS.targetDates];
+    }
     return {
       adults: clampInt(source.adults, 1, 20, DEFAULT_SETTINGS.adults),
       kids: clampInt(source.kids, 0, 20, DEFAULT_SETTINGS.kids),
-      targetDate: typeof source.targetDate === "string" && source.targetDate.trim() ? source.targetDate.trim() : DEFAULT_SETTINGS.targetDate,
+      dateMode,
+      targetDates,
+      targetDate: targetDates[0] || "",
+      fallbackToAnyAvailableDate: typeof source.fallbackToAnyAvailableDate === "boolean" ? source.fallbackToAnyAvailableDate : DEFAULT_SETTINGS.fallbackToAnyAvailableDate,
+      maxDateProbes: clampInt(source.maxDateProbes, 1, 20, DEFAULT_SETTINGS.maxDateProbes),
       seatingPreferences: normalizeStringList(
         source.seatingPreferences,
         DEFAULT_SETTINGS.seatingPreferences
@@ -848,14 +871,114 @@
     }
     return value.replace(/["\\]/g, "\\$&");
   }
+  function isCalendarDayCellAvailable(cell, selectors = INLINE_SELECTORS) {
+    if (isOutsideMonthCell(cell) || isElementDisabled(cell)) {
+      return false;
+    }
+    const dataDisabled = cell.getAttribute("data-disabled");
+    const dataAvailable = cell.getAttribute("data-available");
+    const dataFull = cell.getAttribute("data-full");
+    if (dataDisabled === "true" || dataAvailable === "false" || dataFull === "true") {
+      return false;
+    }
+    const cls = (cell.getAttribute("class") || "").toLowerCase();
+    if (/\b(full|waitlist|booked|closed|past|muted|strike|line-through)\b/.test(cls)) {
+      return false;
+    }
+    const aria = (cell.getAttribute("aria-label") || "").trim();
+    const title = (cell.getAttribute("title") || "").trim();
+    const text = (cell.textContent || "").replace(/\s+/g, " ").trim();
+    if (isUnavailableText(`${aria} ${title} ${text}`, selectors)) {
+      return false;
+    }
+    if (cell.querySelector("s, del")) {
+      return false;
+    }
+    const style = window.getComputedStyle(cell);
+    const deco = `${style.textDecorationLine || ""} ${style.textDecoration || ""}`.toLowerCase();
+    if (deco.includes("line-through") || style.cursor === "not-allowed") {
+      return false;
+    }
+    const opacity = parseFloat(style.opacity || "1");
+    if (Number.isFinite(opacity) && opacity < 0.6) {
+      return false;
+    }
+    return true;
+  }
+  function extractDayNumber(cell) {
+    const dataDate = (cell.getAttribute("data-date") || "").trim();
+    const isoMatch = dataDate.match(/\d{4}-\d{1,2}-(\d{1,2})$/);
+    if (isoMatch) {
+      const day2 = Number(isoMatch[1]);
+      return day2 >= 1 && day2 <= 31 ? day2 : null;
+    }
+    const text = (cell.textContent || "").replace(/\s+/g, " ").trim();
+    if (!text || text.length > 16) return null;
+    const numMatch = text.match(/^0?(\d{1,2})(?:日)?(?:\s|$)/);
+    if (!numMatch) return null;
+    const day = Number(numMatch[1]);
+    return day >= 1 && day <= 31 ? day : null;
+  }
+  function buildCalendarDayIdentity(cell, displayedMonth) {
+    const dataDate = (cell.getAttribute("data-date") || "").trim();
+    if (dataDate) {
+      return { key: dataDate, label: dataDate };
+    }
+    const day = extractDayNumber(cell);
+    if (day === null) return null;
+    if (displayedMonth) {
+      const mm = String(displayedMonth.month).padStart(2, "0");
+      const dd = String(day).padStart(2, "0");
+      if (displayedMonth.year) {
+        const iso = `${displayedMonth.year}-${mm}-${dd}`;
+        return { key: iso, label: iso };
+      }
+      return {
+        key: `m${mm}-d${dd}`,
+        label: `${displayedMonth.month}月${day}日`
+      };
+    }
+    return { key: `d${day}`, label: `${day}日` };
+  }
+  function collectAvailableCalendarDays(calendarRoot = document, selectors = INLINE_SELECTORS) {
+    const displayed = getDisplayedCalendarMonth(calendarRoot, selectors);
+    const rawCells = queryAllVisible(selectors.calendarDayCells, calendarRoot);
+    const dayCells = rawCells.filter((cell) => {
+      const dataDate = (cell.getAttribute("data-date") || "").trim();
+      if (dataDate) return true;
+      return extractDayNumber(cell) !== null;
+    });
+    const deduped = dayCells.filter((cell) => {
+      const hasChildDay = dayCells.some(
+        (other) => other !== cell && cell.contains(other)
+      );
+      return !hasChildDay;
+    });
+    const results = [];
+    const seenKeys = /* @__PURE__ */ new Set();
+    for (const cell of deduped) {
+      if (!isCalendarDayCellAvailable(cell, selectors)) continue;
+      const identity = buildCalendarDayIdentity(cell, displayed);
+      if (!identity || seenKeys.has(identity.key)) continue;
+      seenKeys.add(identity.key);
+      results.push({
+        key: identity.key,
+        label: identity.label,
+        element: cell
+      });
+    }
+    return results;
+  }
   function findMatchingDayCell(target, calendarRoot, currentMonthMatches, selectors = INLINE_SELECTORS) {
     if (target.isoDate) {
       const exactDataDate = calendarRoot.querySelector(
         `[data-date="${escapeCssValue(target.isoDate)}"]`
       );
       if (exactDataDate && !isOurUiElement(exactDataDate) && isElementVisible(exactDataDate)) {
-        const available = !isElementDisabled(exactDataDate) && !isUnavailableText(exactDataDate.textContent || "", selectors);
-        return { element: exactDataDate, available };
+        return {
+          element: exactDataDate,
+          available: isCalendarDayCellAvailable(exactDataDate, selectors)
+        };
       }
     }
     const cells = queryAllVisible(selectors.calendarDayCells, calendarRoot);
@@ -870,8 +993,10 @@
       const exactSuffixHit = dataDate && !target.year && dataDate.endsWith(`-${String(target.month).padStart(2, "0")}-${String(target.day).padStart(2, "0")}`);
       const dayNumberHit = currentMonthMatches && !isOutsideMonthCell(cell) && new RegExp(`^0?${target.day}(?:日)?(?:\\s|$)`).test(text) && text.length <= 16;
       if (exactLabelHit || exactSuffixHit || dayNumberHit) {
-        const available = !isElementDisabled(cell) && !isUnavailableText(`${aria} ${text}`, selectors);
-        return { element: cell, available };
+        return {
+          element: cell,
+          available: isCalendarDayCellAvailable(cell, selectors)
+        };
       }
     }
     return null;
@@ -896,15 +1021,7 @@
       return text.length <= 24 && /(\d{1,2}\s*月\s*\d{1,2}\s*日|選擇日期|用餐日期)/.test(text);
     }) ?? null;
   }
-  async function selectTargetDate(settings, actionOpts, callbacks, selectors = INLINE_SELECTORS) {
-    const parsed = parseTargetDate(settings.targetDate);
-    if (!parsed) {
-      return {
-        step: "date",
-        status: "not_found",
-        detail: `日期格式無法解析：${settings.targetDate}（請使用 YYYY-MM-DD 或 2月6日）`
-      };
-    }
+  async function ensureCalendarOpen(actionOpts, callbacks, selectors = INLINE_SELECTORS) {
     let calendarRoot = getCalendarContainer(selectors);
     if (!calendarRoot) {
       const trigger = findDateTrigger(selectors);
@@ -913,19 +1030,21 @@
         await humanClick(trigger, actionOpts);
         calendarRoot = await waitForVisibleElement(
           () => getCalendarContainer(selectors),
-          2200
+          actionOpts.humanPace ? 2200 : 250
         );
         await waitNaturalPause(180, 320, actionOpts.humanPace);
       }
     }
-    const searchRoot = calendarRoot ?? document;
-    for (let stepIdx = 0; stepIdx <= settings.maxMonthSteps; stepIdx += 1) {
+    return calendarRoot ?? document;
+  }
+  async function trySelectSpecificDateOnCalendar(parsed, maxMonthSteps, actionOpts, callbacks, selectors = INLINE_SELECTORS) {
+    const searchRoot = await ensureCalendarOpen(actionOpts, callbacks, selectors);
+    for (let stepIdx = 0; stepIdx <= maxMonthSteps; stepIdx += 1) {
       const blocker = detectSafetyBlocker();
       if (blocker.blocked) {
         return {
-          step: "date",
           status: "blocked",
-          detail: blocker.reason || "偵測到驗證或付款步驟"
+          reason: blocker.reason || "偵測到驗證或付款步驟"
         };
       }
       const displayed = getDisplayedCalendarMonth(searchRoot, selectors);
@@ -933,25 +1052,26 @@
       const currentMonthMatches = displayed ? monthDiff === 0 : true;
       const match = findMatchingDayCell(parsed, searchRoot, currentMonthMatches, selectors);
       if (match && (currentMonthMatches || parsed.isoDate)) {
+        const label = parsed.isoDate || `${parsed.month}月${parsed.day}日`;
+        const key = (match.element.getAttribute("data-date") || "").trim() || label;
         if (!match.available) {
           return {
-            step: "date",
-            status: "not_found",
-            detail: `找到目標日期 ${parsed.raw}，但該日期目前不可選或已額滿`,
-            matchedText: (match.element.textContent || "").trim()
+            status: "unavailable",
+            key,
+            label,
+            reason: `${label}（不可選／已客滿）`
           };
         }
         callbacks.onStatus?.(`⏳ 選取日期 ${parsed.month}/${parsed.day}...`);
         await humanClick(match.element, actionOpts);
         await waitForDomSettled(260, 1400);
         return {
-          step: "date",
-          status: "success",
-          detail: `已選取用餐日期：${parsed.isoDate || `${parsed.month}月${parsed.day}日`}`,
-          matchedText: parsed.isoDate || `${parsed.month}月${parsed.day}日`
+          status: "selected",
+          key,
+          label
         };
       }
-      if (stepIdx === settings.maxMonthSteps) {
+      if (stepIdx === maxMonthSteps) {
         break;
       }
       const goPrev = monthDiff < 0;
@@ -966,9 +1086,48 @@
       await waitNaturalPause(180, 320, actionOpts.humanPace);
     }
     return {
-      step: "date",
       status: "not_found",
-      detail: `在目前日曆範圍內找不到可選日期「${parsed.raw}」`
+      label: parsed.raw,
+      reason: `${parsed.raw}（日曆範圍內未找到）`
+    };
+  }
+  async function trySelectNextAnyAvailableDateOnCalendar(triedKeys, maxMonthSteps, actionOpts, callbacks, selectors = INLINE_SELECTORS) {
+    const searchRoot = await ensureCalendarOpen(actionOpts, callbacks, selectors);
+    for (let stepIdx = 0; stepIdx <= maxMonthSteps; stepIdx += 1) {
+      const blocker = detectSafetyBlocker();
+      if (blocker.blocked) {
+        return {
+          status: "blocked",
+          reason: blocker.reason || "偵測到驗證或付款步驟"
+        };
+      }
+      const availableDays = collectAvailableCalendarDays(searchRoot, selectors);
+      const nextCandidate = availableDays.find((d) => !triedKeys.has(d.key));
+      if (nextCandidate) {
+        callbacks.onStatus?.(`⏳ 自動選取有位日期 ${nextCandidate.label}...`);
+        await humanClick(nextCandidate.element, actionOpts);
+        await waitForDomSettled(260, 1400);
+        return {
+          status: "selected",
+          key: nextCandidate.key,
+          label: nextCandidate.label
+        };
+      }
+      if (stepIdx === maxMonthSteps) {
+        break;
+      }
+      const nextArrow = queryFirstVisible(selectors.calendarNextMonthButtons, searchRoot) ?? queryFirstVisible(selectors.calendarNextMonthButtons, document);
+      if (!nextArrow || isElementDisabled(nextArrow)) {
+        break;
+      }
+      callbacks.onStatus?.("⏳ 當月無可訂日期，切換至下一個月...");
+      await humanClick(nextArrow, actionOpts);
+      await waitForDomSettled(220, 1e3);
+      await waitNaturalPause(180, 320, actionOpts.humanPace);
+    }
+    return {
+      status: "not_found",
+      reason: "在日曆範圍內找不到任何可預訂日期"
     };
   }
   function collectSeatingCandidates(selectors = INLINE_SELECTORS) {
@@ -1253,6 +1412,47 @@
       detail: `找不到指定時段（${prefs.join(" / ")}）`
     };
   }
+  async function evaluateSelectedDate(settings, actionOpts, callbacks, selectors) {
+    await waitNaturalPause(240, 420, settings.humanPace);
+    const postDateBlocker = detectSafetyBlocker();
+    if (postDateBlocker.blocked) {
+      const reason = postDateBlocker.reason || "偵測到驗證或付款步驟，已交由手動處理";
+      return {
+        blocked: true,
+        blockerReason: reason,
+        seatingRes: { step: "seating", status: "blocked", detail: reason },
+        timeRes: null,
+        hasAvailableSlot: false
+      };
+    }
+    let seatingRes = await selectPreferredSeating(settings, actionOpts, callbacks, selectors);
+    let timeRes = null;
+    if (settings.preferredTimes.length > 0 || settings.autoSelectFirstAvailableTime) {
+      await waitNaturalPause(220, 380, settings.humanPace);
+      timeRes = await selectPreferredTimeSlot(settings, actionOpts, callbacks, selectors);
+      if (seatingRes.status === "not_found" && (timeRes.status === "success" || timeRes.status === "fallback")) {
+        await waitNaturalPause(220, 360, settings.humanPace);
+        const retrySeating = await selectPreferredSeating(settings, actionOpts, callbacks, selectors);
+        if (retrySeating.status === "success" || retrySeating.status === "fallback") {
+          seatingRes = retrySeating;
+        }
+      }
+    }
+    const timeMissing = timeRes !== null && timeRes.status === "not_found";
+    const hasAvailableSlot = !timeMissing;
+    return {
+      blocked: false,
+      seatingRes,
+      timeRes,
+      hasAvailableSlot
+    };
+  }
+  function formatShortDateLabel(raw) {
+    if (!raw) return "";
+    const parsed = parseTargetDate(raw);
+    if (parsed) return `${parsed.month}/${parsed.day}`;
+    return raw;
+  }
   async function executeQuickSelectOnce(settings, callbacks = {}, selectors = INLINE_SELECTORS) {
     const steps = [];
     const actionOpts = {
@@ -1279,47 +1479,155 @@
     const kidRes = await selectPartyCount("kid", settings.kids, actionOpts, selectors);
     steps.push(kidRes);
     await waitNaturalPause(240, 420, settings.humanPace);
-    const dateRes = await selectTargetDate(settings, actionOpts, callbacks, selectors);
-    steps.push(dateRes);
-    if (dateRes.status === "blocked") {
-      return {
-        ok: false,
-        blocked: true,
-        blockerReason: dateRes.detail,
-        steps,
-        headline: "🛑 偵測到驗證／付款，已交由手動"
+    const triedDateKeys = /* @__PURE__ */ new Set();
+    const skippedDateReasons = [];
+    const maxDateProbes = Math.max(1, settings.maxDateProbes || 6);
+    let probesUsed = 0;
+    let finalDateRes = null;
+    let finalSeatingRes = null;
+    let finalTimeRes = null;
+    let lockedAvailableDate = false;
+    const candidateDateStrings = settings.dateMode === "specific" ? settings.targetDates.length > 0 ? settings.targetDates : settings.targetDate ? [settings.targetDate] : [] : [];
+    for (let i = 0; i < candidateDateStrings.length; i += 1) {
+      const rawDate = candidateDateStrings[i];
+      const parsed = parseTargetDate(rawDate);
+      if (!parsed) {
+        skippedDateReasons.push(`${rawDate}（格式錯誤）`);
+        continue;
+      }
+      const attempt = await trySelectSpecificDateOnCalendar(
+        parsed,
+        settings.maxMonthSteps,
+        actionOpts,
+        callbacks,
+        selectors
+      );
+      if (attempt.status === "blocked") {
+        const reason = attempt.reason || "偵測到驗證或付款步驟";
+        steps.push({ step: "date", status: "blocked", detail: reason });
+        return {
+          ok: false,
+          blocked: true,
+          blockerReason: reason,
+          steps,
+          headline: "🛑 偵測到驗證／付款，已交由手動"
+        };
+      }
+      if (attempt.key) triedDateKeys.add(attempt.key);
+      if (attempt.status !== "selected") {
+        skippedDateReasons.push(attempt.reason || `${rawDate}（不可選）`);
+        continue;
+      }
+      probesUsed += 1;
+      const chosenLabel = attempt.label || rawDate;
+      const evalOutcome = await evaluateSelectedDate(settings, actionOpts, callbacks, selectors);
+      if (evalOutcome.blocked) {
+        const reason = evalOutcome.blockerReason || "偵測到驗證或付款步驟";
+        steps.push({ step: "safety", status: "blocked", detail: reason });
+        return {
+          ok: false,
+          blocked: true,
+          blockerReason: reason,
+          steps,
+          headline: "🛑 偵測到驗證／付款，已交由手動"
+        };
+      }
+      const isPrimaryDate = i === 0 && skippedDateReasons.length === 0;
+      finalDateRes = {
+        step: "date",
+        status: isPrimaryDate ? "success" : "fallback",
+        detail: isPrimaryDate ? `已選取用餐日期：${chosenLabel}` : `${skippedDateReasons.join("、")} → 已改選優先日期：${chosenLabel}`,
+        matchedText: chosenLabel
       };
+      finalSeatingRes = evalOutcome.seatingRes;
+      finalTimeRes = evalOutcome.timeRes;
+      const hasMoreSpecificDates = i < candidateDateStrings.length - 1;
+      const canProbeMore = probesUsed < maxDateProbes && (hasMoreSpecificDates || settings.fallbackToAnyAvailableDate);
+      if (evalOutcome.hasAvailableSlot || !canProbeMore) {
+        lockedAvailableDate = evalOutcome.hasAvailableSlot;
+        break;
+      }
+      skippedDateReasons.push(`${chosenLabel}（當日無可訂時段）`);
     }
-    await waitNaturalPause(260, 450, settings.humanPace);
-    const postDateBlocker = detectSafetyBlocker();
-    if (postDateBlocker.blocked) {
-      const reason = postDateBlocker.reason || "偵測到驗證或付款步驟，已交由手動處理";
-      steps.push({ step: "safety", status: "blocked", detail: reason });
-      return {
-        ok: false,
-        blocked: true,
-        blockerReason: reason,
-        steps,
-        headline: "🛑 偵測到驗證／付款，已交由手動"
-      };
-    }
-    let seatingRes = await selectPreferredSeating(settings, actionOpts, callbacks, selectors);
-    steps.push(seatingRes);
-    let timeRes = null;
-    if (settings.preferredTimes.length > 0 || settings.autoSelectFirstAvailableTime) {
-      await waitNaturalPause(240, 400, settings.humanPace);
-      timeRes = await selectPreferredTimeSlot(settings, actionOpts, callbacks, selectors);
-      steps.push(timeRes);
-      if (seatingRes.status === "not_found" && (timeRes.status === "success" || timeRes.status === "fallback")) {
-        await waitNaturalPause(240, 380, settings.humanPace);
-        const retrySeating = await selectPreferredSeating(settings, actionOpts, callbacks, selectors);
-        if (retrySeating.status === "success" || retrySeating.status === "fallback") {
-          seatingRes = retrySeating;
-          const idx = steps.findIndex((s) => s.step === "seating");
-          if (idx >= 0) steps[idx] = retrySeating;
+    const shouldScanAnyAvailable = !lockedAvailableDate && (settings.dateMode === "any_available" || settings.fallbackToAnyAvailableDate);
+    if (shouldScanAnyAvailable) {
+      while (probesUsed < maxDateProbes) {
+        const attempt = await trySelectNextAnyAvailableDateOnCalendar(
+          triedDateKeys,
+          settings.maxMonthSteps,
+          actionOpts,
+          callbacks,
+          selectors
+        );
+        if (attempt.status === "blocked") {
+          const reason = attempt.reason || "偵測到驗證或付款步驟";
+          steps.push({ step: "date", status: "blocked", detail: reason });
+          return {
+            ok: false,
+            blocked: true,
+            blockerReason: reason,
+            steps,
+            headline: "🛑 偵測到驗證／付款，已交由手動"
+          };
         }
+        if (attempt.status !== "selected") {
+          break;
+        }
+        if (attempt.key) triedDateKeys.add(attempt.key);
+        probesUsed += 1;
+        const chosenLabel = attempt.label || "可訂日期";
+        const evalOutcome = await evaluateSelectedDate(settings, actionOpts, callbacks, selectors);
+        if (evalOutcome.blocked) {
+          const reason = evalOutcome.blockerReason || "偵測到驗證或付款步驟";
+          steps.push({ step: "safety", status: "blocked", detail: reason });
+          return {
+            ok: false,
+            blocked: true,
+            blockerReason: reason,
+            steps,
+            headline: "🛑 偵測到驗證／付款，已交由手動"
+          };
+        }
+        const isAnyMode = settings.dateMode === "any_available";
+        finalDateRes = {
+          step: "date",
+          status: isAnyMode ? "success" : "fallback",
+          detail: isAnyMode ? skippedDateReasons.length > 0 ? `${skippedDateReasons.join("、")} → 已自動選取有位日期：${chosenLabel}` : `已自動選取有位日期：${chosenLabel}` : skippedDateReasons.length > 0 ? `${skippedDateReasons.join("、")} → 已自動備援有位日期：${chosenLabel}` : `已自動備援有位日期：${chosenLabel}`,
+          matchedText: chosenLabel
+        };
+        finalSeatingRes = evalOutcome.seatingRes;
+        finalTimeRes = evalOutcome.timeRes;
+        if (evalOutcome.hasAvailableSlot) {
+          lockedAvailableDate = true;
+          break;
+        }
+        skippedDateReasons.push(`${chosenLabel}（當日無可訂時段）`);
       }
     }
+    if (!finalDateRes) {
+      finalDateRes = {
+        step: "date",
+        status: "not_found",
+        detail: skippedDateReasons.length > 0 ? `找不到可預訂日期（${skippedDateReasons.join("、")}）` : "在日曆範圍內找不到任何可預訂日期"
+      };
+      const fallbackEval = await evaluateSelectedDate(settings, actionOpts, callbacks, selectors);
+      if (fallbackEval.blocked) {
+        const reason = fallbackEval.blockerReason || "偵測到驗證或付款步驟";
+        steps.push({ step: "safety", status: "blocked", detail: reason });
+        return {
+          ok: false,
+          blocked: true,
+          blockerReason: reason,
+          steps,
+          headline: "🛑 偵測到驗證／付款，已交由手動"
+        };
+      }
+      finalSeatingRes = fallbackEval.seatingRes;
+      finalTimeRes = fallbackEval.timeRes;
+    }
+    steps.push(finalDateRes);
+    if (finalSeatingRes) steps.push(finalSeatingRes);
+    if (finalTimeRes) steps.push(finalTimeRes);
     const succeededCount = steps.filter((s) => s.status === "success" || s.status === "fallback").length;
     const missingSteps = steps.filter((s) => s.status === "not_found");
     const usedFallback = steps.some((s) => s.status === "fallback");
@@ -1336,14 +1644,18 @@
         time: "時段"
       };
       headline = `⚠️ 部分完成（未找到：${missingSteps.map((s) => labels[s.step]).join("、")}）`;
-    } else if (usedFallback && seatingRes.matchedText && seatingRes.status === "fallback") {
-      const timeSuffix = timeRes?.matchedText ? `・${timeRes.matchedText}` : "";
-      headline = `✓ 已改選備援：${seatingRes.matchedText}${timeSuffix}`;
+    } else if (usedFallback && finalDateRes.status === "fallback" && finalDateRes.matchedText) {
+      const dateShort = formatShortDateLabel(finalDateRes.matchedText);
+      const timeSuffix = finalTimeRes?.matchedText ? `・${finalTimeRes.matchedText}` : "";
+      const seatSuffix = finalSeatingRes?.matchedText ? `・${finalSeatingRes.matchedText}` : "";
+      headline = `✓ 已改選有位日期：${dateShort}${timeSuffix}${seatSuffix}`;
+    } else if (usedFallback && finalSeatingRes?.matchedText && finalSeatingRes.status === "fallback") {
+      const timeSuffix = finalTimeRes?.matchedText ? `・${finalTimeRes.matchedText}` : "";
+      headline = `✓ 已改選備援：${finalSeatingRes.matchedText}${timeSuffix}`;
     } else {
-      const timeLabel = timeRes?.matchedText ? `・${timeRes.matchedText}` : "";
-      const seatLabel = seatingRes.matchedText ? `・${seatingRes.matchedText}` : "";
-      const parsedDate = parseTargetDate(settings.targetDate);
-      const dateShort = parsedDate ? `${parsedDate.month}/${parsedDate.day}` : settings.targetDate;
+      const dateShort = formatShortDateLabel(finalDateRes.matchedText || settings.targetDate);
+      const timeLabel = finalTimeRes?.matchedText ? `・${finalTimeRes.matchedText}` : "";
+      const seatLabel = finalSeatingRes?.matchedText ? `・${finalSeatingRes.matchedText}` : "";
       headline = `✓ ${settings.adults}大${settings.kids}小・${dateShort}${timeLabel}${seatLabel}`;
     }
     return {
@@ -1518,7 +1830,9 @@
     const modalCard = document.createElement("div");
     Object.assign(modalCard.style, {
       width: "100%",
-      maxWidth: "370px",
+      maxWidth: "400px",
+      maxHeight: "90vh",
+      overflowY: "auto",
       background: "#ffffff",
       borderRadius: "14px",
       border: "1px solid #cbd5e1",
@@ -1544,9 +1858,35 @@
       </div>
     </div>
 
-    <div style="margin-bottom:10px;">
-      <label for="ot-qs-date" style="display:block;font-size:12px;font-weight:600;margin-bottom:4px;color:#334155;">目標用餐日期（YYYY-MM-DD 或 2月6日）</label>
-      <input id="ot-qs-date" type="text" placeholder="2027-02-06" style="width:100%;box-sizing:border-box;height:34px;padding:0 10px;border:1px solid #cbd5e1;border-radius:8px;font-size:13px;" />
+    <div style="margin-bottom:10px;padding:10px;border:1px solid #e2e8f0;border-radius:10px;background:#f8fafc;">
+      <div style="font-size:12px;font-weight:700;margin-bottom:6px;color:#0f172a;">用餐日期模式</div>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-bottom:8px;">
+        <label style="display:flex;align-items:center;gap:5px;padding:6px 8px;border:1px solid #cbd5e1;border-radius:8px;background:#ffffff;cursor:pointer;font-size:12px;">
+          <input id="ot-qs-mode-specific" type="radio" name="ot-qs-date-mode" value="specific" /> 複選指定日期
+        </label>
+        <label style="display:flex;align-items:center;gap:5px;padding:6px 8px;border:1px solid #cbd5e1;border-radius:8px;background:#ffffff;cursor:pointer;font-size:12px;">
+          <input id="ot-qs-mode-any" type="radio" name="ot-qs-date-mode" value="any_available" /> 只要有位置都可以
+        </label>
+      </div>
+
+      <div id="ot-qs-specific-box">
+        <div style="display:grid;grid-template-columns:1fr auto;gap:6px;margin-bottom:6px;">
+          <input id="ot-qs-date-picker" type="date" style="width:100%;box-sizing:border-box;height:32px;padding:0 8px;border:1px solid #cbd5e1;border-radius:8px;font-size:12.5px;background:#ffffff;" />
+          <button type="button" id="ot-qs-add-date" style="height:32px;padding:0 10px;border:none;border-radius:8px;background:#0d9488;color:#ffffff;font-weight:700;cursor:pointer;font-size:12px;white-space:nowrap;">＋ 加入日期</button>
+        </div>
+
+        <div id="ot-qs-date-chips" style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:6px;min-height:24px;"></div>
+
+        <input id="ot-qs-dates-text" type="text" placeholder="或直接輸入多個日期，逗號分隔（例：2027-02-06, 2027-02-07）" style="width:100%;box-sizing:border-box;height:30px;padding:0 8px;border:1px solid #cbd5e1;border-radius:6px;font-size:12px;background:#ffffff;margin-bottom:6px;" />
+
+        <label style="display:flex;align-items:center;gap:6px;font-size:12px;color:#334155;cursor:pointer;">
+          <input id="ot-qs-fallback-any-date" type="checkbox" /> 以上指定日期皆無空位時，自動改選第一個有空位的日期
+        </label>
+      </div>
+
+      <div id="ot-qs-any-box" style="display:none;font-size:12px;color:#0f766e;background:#f0fdfa;border:1px solid #99f6e4;border-radius:8px;padding:8px 10px;line-height:1.45;">
+        ✨ 不限特定日期：點擊後會從目前日曆月份起，自動尋找第一個可預訂且有空位時段的日期（支援自動跨月）。
+      </div>
     </div>
 
     <div style="margin-bottom:10px;">
@@ -1686,10 +2026,75 @@
         toastEl.style.display = "none";
       }, 5200);
     }
+    let draftDates = [];
+    function syncDateModeVisibility() {
+      const anyRadio = modalCard.querySelector("#ot-qs-mode-any");
+      const specificBox = modalCard.querySelector("#ot-qs-specific-box");
+      const anyBox = modalCard.querySelector("#ot-qs-any-box");
+      const isAny = Boolean(anyRadio?.checked);
+      if (specificBox) specificBox.style.display = isAny ? "none" : "block";
+      if (anyBox) anyBox.style.display = isAny ? "block" : "none";
+    }
+    function renderDateChips() {
+      const chipsContainer = modalCard.querySelector("#ot-qs-date-chips");
+      const textInput = modalCard.querySelector("#ot-qs-dates-text");
+      if (textInput) {
+        textInput.value = draftDates.join(", ");
+      }
+      if (!chipsContainer) return;
+      chipsContainer.innerHTML = "";
+      if (draftDates.length === 0) {
+        const emptyHint = document.createElement("span");
+        emptyHint.textContent = "尚未加入指定日期（可使用上方日期選擇器或下方輸入）";
+        Object.assign(emptyHint.style, { fontSize: "11.5px", color: "#64748b" });
+        chipsContainer.appendChild(emptyHint);
+        return;
+      }
+      draftDates.forEach((d, idx) => {
+        const chip = document.createElement("span");
+        Object.assign(chip.style, {
+          display: "inline-flex",
+          alignItems: "center",
+          gap: "4px",
+          padding: "3px 8px",
+          borderRadius: "999px",
+          background: "#ccfbf1",
+          color: "#115e59",
+          fontSize: "12px",
+          fontWeight: "600"
+        });
+        const labelSpan = document.createElement("span");
+        labelSpan.textContent = `${idx + 1}. ${d}`;
+        const removeBtn = document.createElement("button");
+        removeBtn.type = "button";
+        removeBtn.textContent = "×";
+        removeBtn.title = `移除 ${d}`;
+        Object.assign(removeBtn.style, {
+          border: "none",
+          background: "transparent",
+          color: "#0f766e",
+          cursor: "pointer",
+          fontWeight: "700",
+          fontSize: "13px",
+          padding: "0 2px",
+          lineHeight: "1"
+        });
+        removeBtn.addEventListener("click", () => {
+          draftDates = draftDates.filter((_, i) => i !== idx);
+          renderDateChips();
+        });
+        chip.appendChild(labelSpan);
+        chip.appendChild(removeBtn);
+        chipsContainer.appendChild(chip);
+      });
+    }
     function populateModalFields(settings) {
       const adultsInput = modalCard.querySelector("#ot-qs-adults");
       const kidsInput = modalCard.querySelector("#ot-qs-kids");
-      const dateInput = modalCard.querySelector("#ot-qs-date");
+      const specificRadio = modalCard.querySelector("#ot-qs-mode-specific");
+      const anyRadio = modalCard.querySelector("#ot-qs-mode-any");
+      const datePicker = modalCard.querySelector("#ot-qs-date-picker");
+      const fallbackAnyInput = modalCard.querySelector("#ot-qs-fallback-any-date");
       const seatsInput = modalCard.querySelector("#ot-qs-seats");
       const timesInput = modalCard.querySelector("#ot-qs-times");
       const autoTimeInput = modalCard.querySelector("#ot-qs-auto-time");
@@ -1697,26 +2102,42 @@
       const highlightInput = modalCard.querySelector("#ot-qs-highlight");
       if (adultsInput) adultsInput.value = String(settings.adults);
       if (kidsInput) kidsInput.value = String(settings.kids);
-      if (dateInput) dateInput.value = settings.targetDate;
+      if (specificRadio) specificRadio.checked = settings.dateMode === "specific";
+      if (anyRadio) anyRadio.checked = settings.dateMode === "any_available";
+      draftDates = [...settings.targetDates];
+      if (datePicker) {
+        const firstIso = settings.targetDates.find((d) => /^\d{4}-\d{2}-\d{2}$/.test(d));
+        datePicker.value = firstIso || "";
+      }
+      if (fallbackAnyInput) fallbackAnyInput.checked = settings.fallbackToAnyAvailableDate;
       if (seatsInput) seatsInput.value = settings.seatingPreferences.join("\n");
       if (timesInput) timesInput.value = settings.preferredTimes.join(", ");
       if (autoTimeInput) autoTimeInput.checked = settings.autoSelectFirstAvailableTime;
       if (paceInput) paceInput.checked = settings.humanPace;
       if (highlightInput) highlightInput.checked = settings.highlightTarget;
+      renderDateChips();
+      syncDateModeVisibility();
     }
     function readModalSettings() {
       const adultsInput = modalCard.querySelector("#ot-qs-adults");
       const kidsInput = modalCard.querySelector("#ot-qs-kids");
-      const dateInput = modalCard.querySelector("#ot-qs-date");
+      const anyRadio = modalCard.querySelector("#ot-qs-mode-any");
+      const datesTextInput = modalCard.querySelector("#ot-qs-dates-text");
+      const fallbackAnyInput = modalCard.querySelector("#ot-qs-fallback-any-date");
       const seatsInput = modalCard.querySelector("#ot-qs-seats");
       const timesInput = modalCard.querySelector("#ot-qs-times");
       const autoTimeInput = modalCard.querySelector("#ot-qs-auto-time");
       const paceInput = modalCard.querySelector("#ot-qs-human-pace");
       const highlightInput = modalCard.querySelector("#ot-qs-highlight");
+      const parsedDates = normalizeStringList(datesTextInput?.value ?? draftDates, []);
+      const dateMode = anyRadio?.checked ? "any_available" : "specific";
       return saveSettings({
         adults: Number(adultsInput?.value ?? 2),
         kids: Number(kidsInput?.value ?? 0),
-        targetDate: (dateInput?.value || "").trim(),
+        dateMode,
+        targetDates: parsedDates,
+        targetDate: parsedDates[0] || "",
+        fallbackToAnyAvailableDate: Boolean(fallbackAnyInput?.checked ?? true),
         seatingPreferences: normalizeStringList(seatsInput?.value || ""),
         preferredTimes: normalizeStringList(timesInput?.value || "", []),
         autoSelectFirstAvailableTime: Boolean(autoTimeInput?.checked ?? true),
@@ -1779,11 +2200,28 @@
     modalBackdrop.addEventListener("click", (e) => {
       if (e.target === modalBackdrop) closeSettingsModal();
     });
+    modalCard.querySelector("#ot-qs-mode-specific")?.addEventListener("change", syncDateModeVisibility);
+    modalCard.querySelector("#ot-qs-mode-any")?.addEventListener("change", syncDateModeVisibility);
+    modalCard.querySelector("#ot-qs-add-date")?.addEventListener("click", () => {
+      const picker = modalCard.querySelector("#ot-qs-date-picker");
+      const val = (picker?.value || "").trim();
+      if (!val) return;
+      if (!draftDates.includes(val)) {
+        draftDates = [...draftDates, val];
+        renderDateChips();
+      }
+    });
+    modalCard.querySelector("#ot-qs-dates-text")?.addEventListener("change", (e) => {
+      const input = e.target;
+      draftDates = Array.from(new Set(normalizeStringList(input.value, [])));
+      renderDateChips();
+    });
     modalCard.querySelector("#ot-qs-save-only")?.addEventListener("click", () => {
       const saved = readModalSettings();
       closeSettingsModal();
+      const dateDesc = saved.dateMode === "any_available" ? "只要有位置都可以" : saved.targetDates.join(" → ") || "未指定日期";
       showToast(
-        `✓ 設定已儲存：${saved.adults}大${saved.kids}小・${saved.targetDate}・${saved.seatingPreferences.join(" → ")}`,
+        `✓ 設定已儲存：${saved.adults}大${saved.kids}小・${dateDesc}・${saved.seatingPreferences.join(" → ")}`,
         "success"
       );
     });
@@ -1831,7 +2269,7 @@
   }
 
   // src/index.ts
-  var VERSION = true ? "1.1.0" : "1.1.0";
+  var VERSION = true ? "1.2.0" : "1.2.0";
   function bootstrapQuickSelect() {
     if (document.getElementById(BAR_ID)) {
       throw new Error("[OrderTable-QuickSelect] UI is already mounted.");

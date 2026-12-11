@@ -15,7 +15,7 @@ import {
 import { BAR_ID, createQuickSelectUI, findQuickFillAnchor, type QuickSelectUIController } from './ui';
 import type { DebugApi } from './types';
 
-const VERSION = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '1.1.0';
+const VERSION = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '1.2.0';
 
 export interface BootstrapHandle {
   ui: QuickSelectUIController;
