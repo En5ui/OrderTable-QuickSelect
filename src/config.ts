@@ -9,6 +9,7 @@ export const DEFAULT_SETTINGS: QuickSelectSettings = {
   targetDate: '2027-02-06',
   seatingPreferences: ['板前(吧台)座位', '一般座位'],
   preferredTimes: [],
+  autoSelectFirstAvailableTime: true,
   humanPace: true,
   highlightTarget: true,
   maxMonthSteps: 12,
@@ -133,11 +134,19 @@ export const INLINE_SELECTORS: SelectorConfig = {
     'label',
   ],
   timeSlotSelectors: [
+    '[data-cy="book-now-time-slot-box"]',
+    '[data-cy*="time-slot" i]',
     'button[data-cy*="time" i]',
+    '[data-testid*="time-slot" i]',
     'button.time-slot',
-    'button[class*="time-slot" i]',
-    'button[class*="timeSlot" i]',
+    '.time-slot',
+    '[class*="time-slot" i]',
+    '[class*="timeSlot" i]',
+    '[role="button"]',
+    '[role="radio"]',
     'button',
+    'label',
+    'a',
   ],
   unavailableKeywords: [
     '已滿',
@@ -193,6 +202,10 @@ export function normalizeSettings(raw: Partial<QuickSelectSettings> | null | und
       DEFAULT_SETTINGS.seatingPreferences
     ),
     preferredTimes: normalizeStringList(source.preferredTimes, []),
+    autoSelectFirstAvailableTime:
+      typeof source.autoSelectFirstAvailableTime === 'boolean'
+        ? source.autoSelectFirstAvailableTime
+        : DEFAULT_SETTINGS.autoSelectFirstAvailableTime,
     humanPace: typeof source.humanPace === 'boolean' ? source.humanPace : DEFAULT_SETTINGS.humanPace,
     highlightTarget:
       typeof source.highlightTarget === 'boolean'

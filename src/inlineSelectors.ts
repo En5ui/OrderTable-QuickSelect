@@ -644,46 +644,266 @@ async function selectPreferredSeating(
   };
 }
 
+export interface TimeSlotCandidate {
+  time: string;
+  text: string;
+  available: boolean;
+  reason?: string;
+  element: HTMLElement;
+}
+
+const MEAL_PERIOD_RANGES: Array<{
+  keywords: string[];
+  startMin: number;
+  endMin: number;
+}> = [
+  { keywords: ['中午', '午餐', '中餐', 'lunch'], startMin: 11 * 60, endMin: 14 * 60 + 29 },
+  { keywords: ['下午茶', '下午餐', '下午', 'afternoon'], startMin: 14 * 60 + 30, endMin: 16 * 60 + 59 },
+  { keywords: ['晚餐', '晚上', '晚間', 'dinner'], startMin: 17 * 60, endMin: 23 * 60 + 59 },
+  { keywords: ['早餐', '早上', 'breakfast'], startMin: 6 * 60, endMin: 10 * 60 + 59 },
+];
+
+function timeToMinutes(hhmm: string): number {
+  const [h, m] = hhmm.split(':').map(Number);
+  return h * 60 + m;
+}
+
+function normalizeTimeStr(raw: string): string | null {
+  const m = (raw || '').match(/\b(\d{1,2}):(\d{2})\b/);
+  if (!m) return null;
+  const h = Number(m[1]);
+  const min = Number(m[2]);
+  if (h < 0 || h > 23 || min < 0 || min > 59) return null;
+  return `${String(h).padStart(2, '0')}:${String(min).padStart(2, '0')}`;
+}
+
+function isMutedGrayColor(colorStr: string): boolean {
+  const match = (colorStr || '').match(/rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i);
+  if (!match) return false;
+  const r = Number(match[1]);
+  const g = Number(match[2]);
+  const b = Number(match[3]);
+  const spread = Math.max(r, g, b) - Math.min(r, g, b);
+  const avg = (r + g + b) / 3;
+  // 淡灰不可選文字（例如 rgb(160,160,160) ~ rgb(215,215,215)）
+  return spread <= 18 && avg >= 135;
+}
+
+function inspectTimeSlotAvailability(
+  el: HTMLElement,
+  text: string,
+  selectors: SelectorConfig
+): { available: boolean; reason?: string } {
+  if (isElementDisabled(el)) {
+    return { available: false, reason: 'disabled' };
+  }
+
+  const dataDisabled = el.getAttribute('data-disabled');
+  const dataAvailable = el.getAttribute('data-available');
+  const dataFull = el.getAttribute('data-full');
+  if (dataDisabled === 'true' || dataAvailable === 'false' || dataFull === 'true') {
+    return { available: false, reason: 'data-attribute-unavailable' };
+  }
+
+  const cls = (el.getAttribute('class') || '').toLowerCase();
+  if (/\b(full|waitlist|booked|closed|cannot|strike|line-through|muted)\b/.test(cls)) {
+    return { available: false, reason: 'unavailable-class' };
+  }
+
+  const aria = (el.getAttribute('aria-label') || '').trim();
+  const title = (el.getAttribute('title') || '').trim();
+  if (isUnavailableText(`${text} ${aria} ${title}`, selectors)) {
+    return { available: false, reason: 'unavailable-keyword' };
+  }
+
+  if (el.querySelector('s, del')) {
+    return { available: false, reason: 'strikethrough-tag' };
+  }
+
+  const nodesToCheck: HTMLElement[] = [el, ...Array.from(el.querySelectorAll<HTMLElement>('span, p, div, a, strong'))];
+  for (const node of nodesToCheck) {
+    const style = window.getComputedStyle(node);
+    const deco = `${style.textDecorationLine || ''} ${style.textDecoration || ''}`.toLowerCase();
+    if (deco.includes('line-through')) {
+      return { available: false, reason: 'line-through-style' };
+    }
+    if (style.cursor === 'not-allowed') {
+      return { available: false, reason: 'cursor-not-allowed' };
+    }
+    const opacity = parseFloat(style.opacity || '1');
+    if (Number.isFinite(opacity) && opacity < 0.7) {
+      return { available: false, reason: 'low-opacity' };
+    }
+    // inline 候補／額滿時段常以「淡灰字＋底線」呈現（例：灰字加底線的 11:30）
+    if (deco.includes('underline') && isMutedGrayColor(style.color)) {
+      return { available: false, reason: 'muted-underlined-slot' };
+    }
+  }
+
+  return { available: true };
+}
+
+/**
+ * 掃描頁面上所有「用餐時段」候選元件，過濾外層多時段容器並精準判斷是否可訂（排除刪除線、淡灰底線、disabled、已滿／候補）。
+ */
+export function collectTimeSlotCandidates(
+  selectors: SelectorConfig = INLINE_SELECTORS
+): TimeSlotCandidate[] {
+  const rawElements = queryAllVisible(selectors.timeSlotSelectors);
+  const matched: Array<{ el: HTMLElement; time: string; text: string }> = [];
+
+  for (const el of rawElements) {
+    const text = (el.textContent || '').replace(/\s+/g, ' ').trim();
+    if (!text || text.length > 32) continue;
+
+    // 僅接受只包含單一時段（HH:MM）的卡片／按鈕，排除同時包住多個時段的外層容器
+    const allTimeMatches = text.match(/\b\d{1,2}:\d{2}\b/g);
+    if (!allTimeMatches || allTimeMatches.length !== 1) continue;
+
+    const normalizedTime = normalizeTimeStr(allTimeMatches[0]);
+    if (!normalizedTime) continue;
+
+    matched.push({ el, time: normalizedTime, text });
+  }
+
+  // 若父子元素同時命中（例如 <button><span>12:00</span></button>），優先保留互動標籤（button/a/label/[role=button]）
+  const deduped = matched.filter((item) => {
+    const hasInteractiveAncestor = matched.some(
+      (other) =>
+        other.el !== item.el &&
+        other.el.contains(item.el) &&
+        /^(BUTTON|A|LABEL)$/.test(other.el.tagName)
+    );
+    if (hasInteractiveAncestor) return false;
+
+    const hasInteractiveDescendant = matched.some(
+      (other) =>
+        other.el !== item.el &&
+        item.el.contains(other.el) &&
+        !/^(BUTTON|A|LABEL)$/.test(item.el.tagName)
+    );
+    return !hasInteractiveDescendant;
+  });
+
+  return deduped.map(({ el, time, text }) => {
+    const status = inspectTimeSlotAvailability(el, text, selectors);
+    return {
+      time,
+      text,
+      available: status.available,
+      reason: status.reason,
+      element: el,
+    };
+  });
+}
+
+function matchTimePreference(candidate: TimeSlotCandidate, pref: string): boolean {
+  const normPrefTime = normalizeTimeStr(pref);
+  if (normPrefTime) {
+    return candidate.time === normPrefTime;
+  }
+
+  const lowerPref = pref.trim().toLowerCase();
+  const mealRange = MEAL_PERIOD_RANGES.find((r) =>
+    r.keywords.some((kw) => lowerPref.includes(kw))
+  );
+  if (mealRange) {
+    const mins = timeToMinutes(candidate.time);
+    return mins >= mealRange.startMin && mins <= mealRange.endMin;
+  }
+
+  return normalizeMatchText(candidate.text).includes(normalizeMatchText(pref));
+}
+
 async function selectPreferredTimeSlot(
   settings: QuickSelectSettings,
   actionOpts: HumanActionOptions,
   callbacks: RunProgressCallbacks,
   selectors: SelectorConfig = INLINE_SELECTORS
 ): Promise<StepResult> {
-  const times = settings.preferredTimes.filter(Boolean);
-  if (times.length === 0) {
+  const prefs = settings.preferredTimes.filter(Boolean);
+  const allowAutoFirst = settings.autoSelectFirstAvailableTime;
+
+  if (prefs.length === 0 && !allowAutoFirst) {
     return {
       step: 'time',
       status: 'skipped',
-      detail: '未指定時段偏好，交由使用者手動挑時段',
+      detail: '未指定時段偏好且已關閉自動選時段，交由手動挑選',
     };
   }
 
-  const slotButtons = queryAllVisible(selectors.timeSlotSelectors).filter((btn) => {
-    const text = (btn.textContent || '').trim();
-    return /\b\d{1,2}:\d{2}\b/.test(text) && !isElementDisabled(btn) && !isUnavailableText(text, selectors);
-  });
+  // 選完日期／桌型後 inline 可能非同步載入時段，先短暫等待時段元件出現
+  let candidates = collectTimeSlotCandidates(selectors);
+  if (candidates.length === 0) {
+    callbacks.onStatus?.('⏳ 等待用餐時段載入...');
+    await waitForVisibleElement(
+      () => collectTimeSlotCandidates(selectors)[0]?.element ?? null,
+      settings.humanPace ? 1800 : 120
+    );
+    candidates = collectTimeSlotCandidates(selectors);
+  }
 
-  for (let i = 0; i < times.length; i += 1) {
-    const targetTime = times[i];
-    const found = slotButtons.find((btn) => (btn.textContent || '').includes(targetTime));
-    if (found) {
-      callbacks.onStatus?.(`⏳ 選取時段 ${targetTime}...`);
-      await humanClick(found, actionOpts);
+  if (candidates.length === 0) {
+    return {
+      step: 'time',
+      status: prefs.length > 0 ? 'not_found' : 'skipped',
+      detail:
+        prefs.length > 0
+          ? `找不到指定時段（${prefs.join(' / ')}）`
+          : '頁面目前未出現用餐時段選項，已略過',
+    };
+  }
+
+  const availableSlots = candidates.filter((c) => c.available);
+  if (availableSlots.length === 0) {
+    return {
+      step: 'time',
+      status: 'not_found',
+      detail: `已找到 ${candidates.length} 個時段，但皆已額滿或不可選（${candidates.map((c) => c.time).join('、')}）`,
+    };
+  }
+
+  // 1. 優先依使用者設定的偏好時段／餐期順序比對
+  for (let i = 0; i < prefs.length; i += 1) {
+    const pref = prefs[i];
+    const hit = availableSlots.find((c) => matchTimePreference(c, pref));
+    if (hit) {
+      callbacks.onStatus?.(`⏳ 選取用餐時段 ${hit.time}...`);
+      await humanClick(hit.element, actionOpts);
       await waitForDomSettled(220, 1000);
       return {
         step: 'time',
         status: i === 0 ? 'success' : 'fallback',
-        detail: `已選取時段：${targetTime}`,
-        matchedText: targetTime,
+        detail:
+          i === 0
+            ? `已選取優先時段：${hit.time}`
+            : `前序偏好時段不可選 → 已備援選取：${hit.time}`,
+        matchedText: hit.time,
       };
     }
+  }
+
+  // 2. 若未指定時段（或指定時段皆已滿）且開啟自動選取第一個可訂時段
+  if (allowAutoFirst) {
+    const firstAvailable = availableSlots[0];
+    callbacks.onStatus?.(`⏳ 自動選取可訂時段 ${firstAvailable.time}...`);
+    await humanClick(firstAvailable.element, actionOpts);
+    await waitForDomSettled(220, 1000);
+    return {
+      step: 'time',
+      status: prefs.length === 0 ? 'success' : 'fallback',
+      detail:
+        prefs.length === 0
+          ? `已自動選取第一個可訂時段：${firstAvailable.time}`
+          : `指定時段（${prefs.join(' / ')}）皆不可選 → 已自動選取可訂時段：${firstAvailable.time}`,
+      matchedText: firstAvailable.time,
+    };
   }
 
   return {
     step: 'time',
     status: 'not_found',
-    detail: `找不到指定時段（${times.join(' / ')}）`,
+    detail: `找不到指定時段（${prefs.join(' / ')}）`,
   };
 }
 
@@ -693,7 +913,8 @@ async function selectPreferredTimeSlot(
  * 2. 選大人人數 → 選小孩人數
  * 3. 選目標日期（必要時跨月切換）
  * 4. 依偏好順序選取桌型（無空位時自動備援）
- * 5. 若有指定偏好時段則單次選取，絕不自動送出最終訂位或付款
+ * 5. 選取用餐時段（依偏好時段／餐期，或自動挑第一個可訂時段；若選完時段後才顯示桌型則再補選一次桌型）
+ * 6. 絕不自動送出最終訂位或付款
  */
 export async function executeQuickSelectOnce(
   settings: QuickSelectSettings,
@@ -760,14 +981,29 @@ export async function executeQuickSelectOnce(
     };
   }
 
-  const seatingRes = await selectPreferredSeating(settings, actionOpts, callbacks, selectors);
+  let seatingRes = await selectPreferredSeating(settings, actionOpts, callbacks, selectors);
   steps.push(seatingRes);
 
-  // Step 5: 選配時段
-  if (settings.preferredTimes.length > 0) {
+  // Step 5: 選取用餐時段（偏好時段／餐期，或自動選取第一個可訂時段）
+  let timeRes: StepResult | null = null;
+  if (settings.preferredTimes.length > 0 || settings.autoSelectFirstAvailableTime) {
     await waitNaturalPause(240, 400, settings.humanPace);
-    const timeRes = await selectPreferredTimeSlot(settings, actionOpts, callbacks, selectors);
+    timeRes = await selectPreferredTimeSlot(settings, actionOpts, callbacks, selectors);
     steps.push(timeRes);
+
+    // 若該餐廳為「先選時段才展開桌型」版面，於成功選時段後再補選一次桌型
+    if (
+      seatingRes.status === 'not_found' &&
+      (timeRes.status === 'success' || timeRes.status === 'fallback')
+    ) {
+      await waitNaturalPause(240, 380, settings.humanPace);
+      const retrySeating = await selectPreferredSeating(settings, actionOpts, callbacks, selectors);
+      if (retrySeating.status === 'success' || retrySeating.status === 'fallback') {
+        seatingRes = retrySeating;
+        const idx = steps.findIndex((s) => s.step === 'seating');
+        if (idx >= 0) steps[idx] = retrySeating;
+      }
+    }
   }
 
   const succeededCount = steps.filter((s) => s.status === 'success' || s.status === 'fallback').length;
@@ -787,13 +1023,15 @@ export async function executeQuickSelectOnce(
       time: '時段',
     };
     headline = `⚠️ 部分完成（未找到：${missingSteps.map((s) => labels[s.step]).join('、')}）`;
-  } else if (usedFallback && seatingRes.matchedText) {
-    headline = `✓ 已改選備援：${seatingRes.matchedText}`;
+  } else if (usedFallback && seatingRes.matchedText && seatingRes.status === 'fallback') {
+    const timeSuffix = timeRes?.matchedText ? `・${timeRes.matchedText}` : '';
+    headline = `✓ 已改選備援：${seatingRes.matchedText}${timeSuffix}`;
   } else {
+    const timeLabel = timeRes?.matchedText ? `・${timeRes.matchedText}` : '';
     const seatLabel = seatingRes.matchedText ? `・${seatingRes.matchedText}` : '';
     const parsedDate = parseTargetDate(settings.targetDate);
     const dateShort = parsedDate ? `${parsedDate.month}/${parsedDate.day}` : settings.targetDate;
-    headline = `✓ ${settings.adults}大${settings.kids}小・${dateShort}${seatLabel}`;
+    headline = `✓ ${settings.adults}大${settings.kids}小・${dateShort}${timeLabel}${seatLabel}`;
   }
 
   return {

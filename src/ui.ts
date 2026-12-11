@@ -262,11 +262,14 @@ export function createQuickSelectUI(
     </div>
 
     <div style="margin-bottom:10px;">
-      <label for="ot-qs-times" style="display:block;font-size:12px;font-weight:600;margin-bottom:4px;color:#334155;">偏好時段（選填，逗號分隔如 18:00, 19:00；留空不選時段）</label>
-      <input id="ot-qs-times" type="text" placeholder="留空僅選人數、日期與桌型" style="width:100%;box-sizing:border-box;height:34px;padding:0 10px;border:1px solid #cbd5e1;border-radius:8px;font-size:13px;" />
+      <label for="ot-qs-times" style="display:block;font-size:12px;font-weight:600;margin-bottom:4px;color:#334155;">偏好用餐時段或餐期（選填，逗號分隔如 中午, 12:00, 18:00）</label>
+      <input id="ot-qs-times" type="text" placeholder="留空時若勾選下方選項會自動挑第一個可訂時段" style="width:100%;box-sizing:border-box;height:34px;padding:0 10px;border:1px solid #cbd5e1;border-radius:8px;font-size:13px;" />
     </div>
 
     <div style="display:flex;flex-direction:column;gap:6px;margin-bottom:14px;font-size:12px;color:#334155;">
+      <label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
+        <input id="ot-qs-auto-time" type="checkbox" /> 未指定時段或指定時段已滿時，自動選擇第一個可訂時段
+      </label>
       <label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
         <input id="ot-qs-human-pace" type="checkbox" /> 啟用貼近人類操作節奏（平滑捲動＋自然停頓）
       </label>
@@ -416,6 +419,7 @@ export function createQuickSelectUI(
     const dateInput = modalCard.querySelector<HTMLInputElement>('#ot-qs-date');
     const seatsInput = modalCard.querySelector<HTMLTextAreaElement>('#ot-qs-seats');
     const timesInput = modalCard.querySelector<HTMLInputElement>('#ot-qs-times');
+    const autoTimeInput = modalCard.querySelector<HTMLInputElement>('#ot-qs-auto-time');
     const paceInput = modalCard.querySelector<HTMLInputElement>('#ot-qs-human-pace');
     const highlightInput = modalCard.querySelector<HTMLInputElement>('#ot-qs-highlight');
 
@@ -424,6 +428,7 @@ export function createQuickSelectUI(
     if (dateInput) dateInput.value = settings.targetDate;
     if (seatsInput) seatsInput.value = settings.seatingPreferences.join('\n');
     if (timesInput) timesInput.value = settings.preferredTimes.join(', ');
+    if (autoTimeInput) autoTimeInput.checked = settings.autoSelectFirstAvailableTime;
     if (paceInput) paceInput.checked = settings.humanPace;
     if (highlightInput) highlightInput.checked = settings.highlightTarget;
   }
@@ -434,6 +439,7 @@ export function createQuickSelectUI(
     const dateInput = modalCard.querySelector<HTMLInputElement>('#ot-qs-date');
     const seatsInput = modalCard.querySelector<HTMLTextAreaElement>('#ot-qs-seats');
     const timesInput = modalCard.querySelector<HTMLInputElement>('#ot-qs-times');
+    const autoTimeInput = modalCard.querySelector<HTMLInputElement>('#ot-qs-auto-time');
     const paceInput = modalCard.querySelector<HTMLInputElement>('#ot-qs-human-pace');
     const highlightInput = modalCard.querySelector<HTMLInputElement>('#ot-qs-highlight');
 
@@ -443,6 +449,7 @@ export function createQuickSelectUI(
       targetDate: (dateInput?.value || '').trim(),
       seatingPreferences: normalizeStringList(seatsInput?.value || ''),
       preferredTimes: normalizeStringList(timesInput?.value || '', []),
+      autoSelectFirstAvailableTime: Boolean(autoTimeInput?.checked ?? true),
       humanPace: Boolean(paceInput?.checked ?? true),
       highlightTarget: Boolean(highlightInput?.checked ?? true),
     });

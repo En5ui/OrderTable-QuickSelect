@@ -41,6 +41,15 @@ console.table(
     tag: c.element.tagName,
   }))
 );
+console.table(
+  inspected.timeSlotCandidates.map((c) => ({
+    time: c.time,
+    text: c.text,
+    available: c.available,
+    reason: c.reason || 'ok',
+    tag: c.element.tagName,
+  }))
+);
 ```
 
 若其中任一項為 `null`，請用 Elements 面板檢查該元件的實際 `id` / `data-cy` / `aria-label`，並對照 [SELECTOR_TUNING.md](SELECTOR_TUNING.md) 補充到 `INLINE_SELECTORS`。

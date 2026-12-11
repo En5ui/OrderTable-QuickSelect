@@ -7,8 +7,10 @@ export interface QuickSelectSettings {
   targetDate: string;
   /** 桌型偏好順序，由高到低；若前項不可選則自動備援下一項 */
   seatingPreferences: string[];
-  /** 可選：偏好時段清單（例：["18:00", "18:30"]）；留空則只選人數、日期與桌型 */
+  /** 可選：偏好時段或餐期清單（例：["中午", "12:00", "18:00"]）；未命中時可自動選第一個可訂時段 */
   preferredTimes: string[];
+  /** 未指定時段或指定時段已滿時，是否自動選取第一個可訂時段（預設開啟） */
+  autoSelectFirstAvailableTime: boolean;
   /** 是否啟用貼近人類的自然操作間隔與逐字輸入節奏 */
   humanPace: boolean;
   /** 點擊或選取前是否顯示藍色外框可視化提示 */
@@ -66,7 +68,7 @@ export interface SelectorConfig {
   calendarDayCells: string[];
   /** 桌型／座位區塊或選項按鈕 */
   seatingOptionSelectors: string[];
-  /** 時段按鈕（僅當使用者有填寫 preferredTimes 時使用） */
+  /** 時段按鈕／卡片選擇器 */
   timeSlotSelectors: string[];
   /** 代表不可選／客滿／售罄的文字關鍵字 */
   unavailableKeywords: string[];
@@ -97,6 +99,13 @@ export interface DebugApi {
     dateTrigger: HTMLElement | null;
     calendarVisible: boolean;
     seatingCandidates: Array<{ text: string; available: boolean; element: HTMLElement }>;
+    timeSlotCandidates: Array<{
+      time: string;
+      text: string;
+      available: boolean;
+      reason?: string;
+      element: HTMLElement;
+    }>;
   };
   humanActions: {
     humanClick: (el: HTMLElement) => Promise<void>;

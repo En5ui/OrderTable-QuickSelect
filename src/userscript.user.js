@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         OrderTable inline 快速選位助手 (QuickSelect)
 // @namespace    https://github.com/En5ui/OrderTable-QuickSelect
-// @version      1.0.0
+// @version      1.1.0
 // @description  在 inline 線上訂位頁面的「一鍵填表 (Alt+Q)」正上方新增單次手動觸發「⚡ 快速選位」按鈕，以貼近人類操作節奏依序選取大人／小孩人數、目標日期（支援跨月切換）與優先／備援桌型。絕不自動輪詢刷單或繞過任何驗證。
 // @author       En5ui
 // @match        https://inline.app/booking/*
@@ -25,6 +25,7 @@
     targetDate: "2027-02-06",
     seatingPreferences: ["板前(吧台)座位", "一般座位"],
     preferredTimes: [],
+    autoSelectFirstAvailableTime: true,
     humanPace: true,
     highlightTarget: true,
     maxMonthSteps: 12
@@ -144,11 +145,19 @@
       "label"
     ],
     timeSlotSelectors: [
+      '[data-cy="book-now-time-slot-box"]',
+      '[data-cy*="time-slot" i]',
       'button[data-cy*="time" i]',
+      '[data-testid*="time-slot" i]',
       "button.time-slot",
-      'button[class*="time-slot" i]',
-      'button[class*="timeSlot" i]',
-      "button"
+      ".time-slot",
+      '[class*="time-slot" i]',
+      '[class*="timeSlot" i]',
+      '[role="button"]',
+      '[role="radio"]',
+      "button",
+      "label",
+      "a"
     ],
     unavailableKeywords: [
       "已滿",
@@ -195,6 +204,7 @@
         DEFAULT_SETTINGS.seatingPreferences
       ),
       preferredTimes: normalizeStringList(source.preferredTimes, []),
+      autoSelectFirstAvailableTime: typeof source.autoSelectFirstAvailableTime === "boolean" ? source.autoSelectFirstAvailableTime : DEFAULT_SETTINGS.autoSelectFirstAvailableTime,
       humanPace: typeof source.humanPace === "boolean" ? source.humanPace : DEFAULT_SETTINGS.humanPace,
       highlightTarget: typeof source.highlightTarget === "boolean" ? source.highlightTarget : DEFAULT_SETTINGS.highlightTarget,
       maxMonthSteps: clampInt(source.maxMonthSteps, 1, 24, DEFAULT_SETTINGS.maxMonthSteps)
@@ -1058,38 +1068,189 @@
       detail: `所有偏好桌型皆無空位或未找到（${skippedReasons.join("、")}）`
     };
   }
+  var MEAL_PERIOD_RANGES = [
+    { keywords: ["中午", "午餐", "中餐", "lunch"], startMin: 11 * 60, endMin: 14 * 60 + 29 },
+    { keywords: ["下午茶", "下午餐", "下午", "afternoon"], startMin: 14 * 60 + 30, endMin: 16 * 60 + 59 },
+    { keywords: ["晚餐", "晚上", "晚間", "dinner"], startMin: 17 * 60, endMin: 23 * 60 + 59 },
+    { keywords: ["早餐", "早上", "breakfast"], startMin: 6 * 60, endMin: 10 * 60 + 59 }
+  ];
+  function timeToMinutes(hhmm) {
+    const [h, m] = hhmm.split(":").map(Number);
+    return h * 60 + m;
+  }
+  function normalizeTimeStr(raw) {
+    const m = (raw || "").match(/\b(\d{1,2}):(\d{2})\b/);
+    if (!m) return null;
+    const h = Number(m[1]);
+    const min = Number(m[2]);
+    if (h < 0 || h > 23 || min < 0 || min > 59) return null;
+    return `${String(h).padStart(2, "0")}:${String(min).padStart(2, "0")}`;
+  }
+  function isMutedGrayColor(colorStr) {
+    const match = (colorStr || "").match(/rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i);
+    if (!match) return false;
+    const r = Number(match[1]);
+    const g = Number(match[2]);
+    const b = Number(match[3]);
+    const spread = Math.max(r, g, b) - Math.min(r, g, b);
+    const avg = (r + g + b) / 3;
+    return spread <= 18 && avg >= 135;
+  }
+  function inspectTimeSlotAvailability(el, text, selectors) {
+    if (isElementDisabled(el)) {
+      return { available: false, reason: "disabled" };
+    }
+    const dataDisabled = el.getAttribute("data-disabled");
+    const dataAvailable = el.getAttribute("data-available");
+    const dataFull = el.getAttribute("data-full");
+    if (dataDisabled === "true" || dataAvailable === "false" || dataFull === "true") {
+      return { available: false, reason: "data-attribute-unavailable" };
+    }
+    const cls = (el.getAttribute("class") || "").toLowerCase();
+    if (/\b(full|waitlist|booked|closed|cannot|strike|line-through|muted)\b/.test(cls)) {
+      return { available: false, reason: "unavailable-class" };
+    }
+    const aria = (el.getAttribute("aria-label") || "").trim();
+    const title = (el.getAttribute("title") || "").trim();
+    if (isUnavailableText(`${text} ${aria} ${title}`, selectors)) {
+      return { available: false, reason: "unavailable-keyword" };
+    }
+    if (el.querySelector("s, del")) {
+      return { available: false, reason: "strikethrough-tag" };
+    }
+    const nodesToCheck = [el, ...Array.from(el.querySelectorAll("span, p, div, a, strong"))];
+    for (const node of nodesToCheck) {
+      const style = window.getComputedStyle(node);
+      const deco = `${style.textDecorationLine || ""} ${style.textDecoration || ""}`.toLowerCase();
+      if (deco.includes("line-through")) {
+        return { available: false, reason: "line-through-style" };
+      }
+      if (style.cursor === "not-allowed") {
+        return { available: false, reason: "cursor-not-allowed" };
+      }
+      const opacity = parseFloat(style.opacity || "1");
+      if (Number.isFinite(opacity) && opacity < 0.7) {
+        return { available: false, reason: "low-opacity" };
+      }
+      if (deco.includes("underline") && isMutedGrayColor(style.color)) {
+        return { available: false, reason: "muted-underlined-slot" };
+      }
+    }
+    return { available: true };
+  }
+  function collectTimeSlotCandidates(selectors = INLINE_SELECTORS) {
+    const rawElements = queryAllVisible(selectors.timeSlotSelectors);
+    const matched = [];
+    for (const el of rawElements) {
+      const text = (el.textContent || "").replace(/\s+/g, " ").trim();
+      if (!text || text.length > 32) continue;
+      const allTimeMatches = text.match(/\b\d{1,2}:\d{2}\b/g);
+      if (!allTimeMatches || allTimeMatches.length !== 1) continue;
+      const normalizedTime = normalizeTimeStr(allTimeMatches[0]);
+      if (!normalizedTime) continue;
+      matched.push({ el, time: normalizedTime, text });
+    }
+    const deduped = matched.filter((item) => {
+      const hasInteractiveAncestor = matched.some(
+        (other) => other.el !== item.el && other.el.contains(item.el) && /^(BUTTON|A|LABEL)$/.test(other.el.tagName)
+      );
+      if (hasInteractiveAncestor) return false;
+      const hasInteractiveDescendant = matched.some(
+        (other) => other.el !== item.el && item.el.contains(other.el) && !/^(BUTTON|A|LABEL)$/.test(item.el.tagName)
+      );
+      return !hasInteractiveDescendant;
+    });
+    return deduped.map(({ el, time, text }) => {
+      const status = inspectTimeSlotAvailability(el, text, selectors);
+      return {
+        time,
+        text,
+        available: status.available,
+        reason: status.reason,
+        element: el
+      };
+    });
+  }
+  function matchTimePreference(candidate, pref) {
+    const normPrefTime = normalizeTimeStr(pref);
+    if (normPrefTime) {
+      return candidate.time === normPrefTime;
+    }
+    const lowerPref = pref.trim().toLowerCase();
+    const mealRange = MEAL_PERIOD_RANGES.find(
+      (r) => r.keywords.some((kw) => lowerPref.includes(kw))
+    );
+    if (mealRange) {
+      const mins = timeToMinutes(candidate.time);
+      return mins >= mealRange.startMin && mins <= mealRange.endMin;
+    }
+    return normalizeMatchText(candidate.text).includes(normalizeMatchText(pref));
+  }
   async function selectPreferredTimeSlot(settings, actionOpts, callbacks, selectors = INLINE_SELECTORS) {
-    const times = settings.preferredTimes.filter(Boolean);
-    if (times.length === 0) {
+    const prefs = settings.preferredTimes.filter(Boolean);
+    const allowAutoFirst = settings.autoSelectFirstAvailableTime;
+    if (prefs.length === 0 && !allowAutoFirst) {
       return {
         step: "time",
         status: "skipped",
-        detail: "未指定時段偏好，交由使用者手動挑時段"
+        detail: "未指定時段偏好且已關閉自動選時段，交由手動挑選"
       };
     }
-    const slotButtons = queryAllVisible(selectors.timeSlotSelectors).filter((btn) => {
-      const text = (btn.textContent || "").trim();
-      return /\b\d{1,2}:\d{2}\b/.test(text) && !isElementDisabled(btn) && !isUnavailableText(text, selectors);
-    });
-    for (let i = 0; i < times.length; i += 1) {
-      const targetTime = times[i];
-      const found = slotButtons.find((btn) => (btn.textContent || "").includes(targetTime));
-      if (found) {
-        callbacks.onStatus?.(`⏳ 選取時段 ${targetTime}...`);
-        await humanClick(found, actionOpts);
+    let candidates = collectTimeSlotCandidates(selectors);
+    if (candidates.length === 0) {
+      callbacks.onStatus?.("⏳ 等待用餐時段載入...");
+      await waitForVisibleElement(
+        () => collectTimeSlotCandidates(selectors)[0]?.element ?? null,
+        settings.humanPace ? 1800 : 120
+      );
+      candidates = collectTimeSlotCandidates(selectors);
+    }
+    if (candidates.length === 0) {
+      return {
+        step: "time",
+        status: prefs.length > 0 ? "not_found" : "skipped",
+        detail: prefs.length > 0 ? `找不到指定時段（${prefs.join(" / ")}）` : "頁面目前未出現用餐時段選項，已略過"
+      };
+    }
+    const availableSlots = candidates.filter((c) => c.available);
+    if (availableSlots.length === 0) {
+      return {
+        step: "time",
+        status: "not_found",
+        detail: `已找到 ${candidates.length} 個時段，但皆已額滿或不可選（${candidates.map((c) => c.time).join("、")}）`
+      };
+    }
+    for (let i = 0; i < prefs.length; i += 1) {
+      const pref = prefs[i];
+      const hit = availableSlots.find((c) => matchTimePreference(c, pref));
+      if (hit) {
+        callbacks.onStatus?.(`⏳ 選取用餐時段 ${hit.time}...`);
+        await humanClick(hit.element, actionOpts);
         await waitForDomSettled(220, 1e3);
         return {
           step: "time",
           status: i === 0 ? "success" : "fallback",
-          detail: `已選取時段：${targetTime}`,
-          matchedText: targetTime
+          detail: i === 0 ? `已選取優先時段：${hit.time}` : `前序偏好時段不可選 → 已備援選取：${hit.time}`,
+          matchedText: hit.time
         };
       }
+    }
+    if (allowAutoFirst) {
+      const firstAvailable = availableSlots[0];
+      callbacks.onStatus?.(`⏳ 自動選取可訂時段 ${firstAvailable.time}...`);
+      await humanClick(firstAvailable.element, actionOpts);
+      await waitForDomSettled(220, 1e3);
+      return {
+        step: "time",
+        status: prefs.length === 0 ? "success" : "fallback",
+        detail: prefs.length === 0 ? `已自動選取第一個可訂時段：${firstAvailable.time}` : `指定時段（${prefs.join(" / ")}）皆不可選 → 已自動選取可訂時段：${firstAvailable.time}`,
+        matchedText: firstAvailable.time
+      };
     }
     return {
       step: "time",
       status: "not_found",
-      detail: `找不到指定時段（${times.join(" / ")}）`
+      detail: `找不到指定時段（${prefs.join(" / ")}）`
     };
   }
   async function executeQuickSelectOnce(settings, callbacks = {}, selectors = INLINE_SELECTORS) {
@@ -1142,12 +1303,22 @@
         headline: "🛑 偵測到驗證／付款，已交由手動"
       };
     }
-    const seatingRes = await selectPreferredSeating(settings, actionOpts, callbacks, selectors);
+    let seatingRes = await selectPreferredSeating(settings, actionOpts, callbacks, selectors);
     steps.push(seatingRes);
-    if (settings.preferredTimes.length > 0) {
+    let timeRes = null;
+    if (settings.preferredTimes.length > 0 || settings.autoSelectFirstAvailableTime) {
       await waitNaturalPause(240, 400, settings.humanPace);
-      const timeRes = await selectPreferredTimeSlot(settings, actionOpts, callbacks, selectors);
+      timeRes = await selectPreferredTimeSlot(settings, actionOpts, callbacks, selectors);
       steps.push(timeRes);
+      if (seatingRes.status === "not_found" && (timeRes.status === "success" || timeRes.status === "fallback")) {
+        await waitNaturalPause(240, 380, settings.humanPace);
+        const retrySeating = await selectPreferredSeating(settings, actionOpts, callbacks, selectors);
+        if (retrySeating.status === "success" || retrySeating.status === "fallback") {
+          seatingRes = retrySeating;
+          const idx = steps.findIndex((s) => s.step === "seating");
+          if (idx >= 0) steps[idx] = retrySeating;
+        }
+      }
     }
     const succeededCount = steps.filter((s) => s.status === "success" || s.status === "fallback").length;
     const missingSteps = steps.filter((s) => s.status === "not_found");
@@ -1165,13 +1336,15 @@
         time: "時段"
       };
       headline = `⚠️ 部分完成（未找到：${missingSteps.map((s) => labels[s.step]).join("、")}）`;
-    } else if (usedFallback && seatingRes.matchedText) {
-      headline = `✓ 已改選備援：${seatingRes.matchedText}`;
+    } else if (usedFallback && seatingRes.matchedText && seatingRes.status === "fallback") {
+      const timeSuffix = timeRes?.matchedText ? `・${timeRes.matchedText}` : "";
+      headline = `✓ 已改選備援：${seatingRes.matchedText}${timeSuffix}`;
     } else {
+      const timeLabel = timeRes?.matchedText ? `・${timeRes.matchedText}` : "";
       const seatLabel = seatingRes.matchedText ? `・${seatingRes.matchedText}` : "";
       const parsedDate = parseTargetDate(settings.targetDate);
       const dateShort = parsedDate ? `${parsedDate.month}/${parsedDate.day}` : settings.targetDate;
-      headline = `✓ ${settings.adults}大${settings.kids}小・${dateShort}${seatLabel}`;
+      headline = `✓ ${settings.adults}大${settings.kids}小・${dateShort}${timeLabel}${seatLabel}`;
     }
     return {
       ok: succeededCount > 0 && missingSteps.length === 0,
@@ -1382,11 +1555,14 @@
     </div>
 
     <div style="margin-bottom:10px;">
-      <label for="ot-qs-times" style="display:block;font-size:12px;font-weight:600;margin-bottom:4px;color:#334155;">偏好時段（選填，逗號分隔如 18:00, 19:00；留空不選時段）</label>
-      <input id="ot-qs-times" type="text" placeholder="留空僅選人數、日期與桌型" style="width:100%;box-sizing:border-box;height:34px;padding:0 10px;border:1px solid #cbd5e1;border-radius:8px;font-size:13px;" />
+      <label for="ot-qs-times" style="display:block;font-size:12px;font-weight:600;margin-bottom:4px;color:#334155;">偏好用餐時段或餐期（選填，逗號分隔如 中午, 12:00, 18:00）</label>
+      <input id="ot-qs-times" type="text" placeholder="留空時若勾選下方選項會自動挑第一個可訂時段" style="width:100%;box-sizing:border-box;height:34px;padding:0 10px;border:1px solid #cbd5e1;border-radius:8px;font-size:13px;" />
     </div>
 
     <div style="display:flex;flex-direction:column;gap:6px;margin-bottom:14px;font-size:12px;color:#334155;">
+      <label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
+        <input id="ot-qs-auto-time" type="checkbox" /> 未指定時段或指定時段已滿時，自動選擇第一個可訂時段
+      </label>
       <label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
         <input id="ot-qs-human-pace" type="checkbox" /> 啟用貼近人類操作節奏（平滑捲動＋自然停頓）
       </label>
@@ -1516,6 +1692,7 @@
       const dateInput = modalCard.querySelector("#ot-qs-date");
       const seatsInput = modalCard.querySelector("#ot-qs-seats");
       const timesInput = modalCard.querySelector("#ot-qs-times");
+      const autoTimeInput = modalCard.querySelector("#ot-qs-auto-time");
       const paceInput = modalCard.querySelector("#ot-qs-human-pace");
       const highlightInput = modalCard.querySelector("#ot-qs-highlight");
       if (adultsInput) adultsInput.value = String(settings.adults);
@@ -1523,6 +1700,7 @@
       if (dateInput) dateInput.value = settings.targetDate;
       if (seatsInput) seatsInput.value = settings.seatingPreferences.join("\n");
       if (timesInput) timesInput.value = settings.preferredTimes.join(", ");
+      if (autoTimeInput) autoTimeInput.checked = settings.autoSelectFirstAvailableTime;
       if (paceInput) paceInput.checked = settings.humanPace;
       if (highlightInput) highlightInput.checked = settings.highlightTarget;
     }
@@ -1532,6 +1710,7 @@
       const dateInput = modalCard.querySelector("#ot-qs-date");
       const seatsInput = modalCard.querySelector("#ot-qs-seats");
       const timesInput = modalCard.querySelector("#ot-qs-times");
+      const autoTimeInput = modalCard.querySelector("#ot-qs-auto-time");
       const paceInput = modalCard.querySelector("#ot-qs-human-pace");
       const highlightInput = modalCard.querySelector("#ot-qs-highlight");
       return saveSettings({
@@ -1540,6 +1719,7 @@
         targetDate: (dateInput?.value || "").trim(),
         seatingPreferences: normalizeStringList(seatsInput?.value || ""),
         preferredTimes: normalizeStringList(timesInput?.value || "", []),
+        autoSelectFirstAvailableTime: Boolean(autoTimeInput?.checked ?? true),
         humanPace: Boolean(paceInput?.checked ?? true),
         highlightTarget: Boolean(highlightInput?.checked ?? true)
       });
@@ -1651,7 +1831,7 @@
   }
 
   // src/index.ts
-  var VERSION = true ? "1.0.0" : "1.0.0";
+  var VERSION = true ? "1.1.0" : "1.1.0";
   function bootstrapQuickSelect() {
     if (document.getElementById(BAR_ID)) {
       throw new Error("[OrderTable-QuickSelect] UI is already mounted.");
@@ -1703,7 +1883,8 @@
         calendarVisible: Boolean(
           INLINE_SELECTORS.calendarContainers.some((sel) => document.querySelector(sel))
         ),
-        seatingCandidates: collectSeatingCandidates(INLINE_SELECTORS)
+        seatingCandidates: collectSeatingCandidates(INLINE_SELECTORS),
+        timeSlotCandidates: collectTimeSlotCandidates(INLINE_SELECTORS)
       }),
       humanActions: {
         humanClick: (el) => humanClick(el),

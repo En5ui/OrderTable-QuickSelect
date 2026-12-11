@@ -329,4 +329,81 @@ describe('executeQuickSelectOnce on simulated inline booking page', () => {
     expect(summary.ok).toBe(false);
     expect(summary.steps[0].step).toBe('safety');
   });
+
+  it('auto-selects first available time slot (12:00) and skips muted-underlined 11:30 even when preferredTimes is empty', async () => {
+    mountSimulatedInlinePage({ counterFull: false });
+
+    const section = document.createElement('section');
+    section.innerHTML = `
+      <h3>用餐時段</h3>
+      <div>中午</div>
+      <div class="slots-grid">
+        <button type="button" id="slot-1130" class="time-slot">
+          <span style="color: rgb(176, 176, 176); text-decoration: underline;">11:30</span>
+        </button>
+        <button type="button" id="slot-1200" class="time-slot">
+          <span style="color: rgb(51, 51, 51);">12:00</span>
+        </button>
+      </div>
+    `;
+    document.body.appendChild(section);
+
+    let clickedSlot = '';
+    section.addEventListener('click', (e) => {
+      const btn = (e.target as HTMLElement).closest('button');
+      if (btn) clickedSlot = btn.id;
+    });
+
+    const summary = await executeQuickSelectOnce({
+      ...DEFAULT_SETTINGS,
+      adults: 2,
+      kids: 0,
+      targetDate: '2027-02-06',
+      seatingPreferences: ['板前(吧台)座位', '一般座位'],
+      preferredTimes: [],
+      autoSelectFirstAvailableTime: true,
+      humanPace: false,
+      highlightTarget: false,
+    });
+
+    expect(summary.ok).toBe(true);
+    expect(clickedSlot).toBe('slot-1200');
+    const timeStep = summary.steps.find((s) => s.step === 'time');
+    expect(timeStep?.status).toBe('success');
+    expect(timeStep?.matchedText).toBe('12:00');
+  });
+
+  it('matches meal period keyword (中午) and skips strikethrough/disabled 11:30 to pick 12:00', async () => {
+    mountSimulatedInlinePage({ counterFull: false });
+
+    const section = document.createElement('section');
+    section.innerHTML = `
+      <div role="button" id="slot-1130" style="text-decoration: line-through;">11:30</div>
+      <div role="button" id="slot-1200">12:00</div>
+      <div role="button" id="slot-1800">18:00</div>
+    `;
+    document.body.appendChild(section);
+
+    let clickedSlot = '';
+    section.addEventListener('click', (e) => {
+      const target = (e.target as HTMLElement).closest('[role="button"]');
+      if (target) clickedSlot = target.id;
+    });
+
+    const summary = await executeQuickSelectOnce({
+      ...DEFAULT_SETTINGS,
+      adults: 2,
+      kids: 0,
+      targetDate: '2027-02-06',
+      seatingPreferences: ['板前(吧台)座位', '一般座位'],
+      preferredTimes: ['中午'],
+      autoSelectFirstAvailableTime: true,
+      humanPace: false,
+      highlightTarget: false,
+    });
+
+    expect(summary.ok).toBe(true);
+    expect(clickedSlot).toBe('slot-1200');
+    expect(summary.headline).toContain('12:00');
+  });
 });
